@@ -6,12 +6,12 @@ namespace mcp;
 // =============================================================================
 
 /// Latest stateless MCP specification revision.
-pub const PROTOCOL_VERSION_LATEST: str = "2026-07-28";
+pub const PROTOCOL_VERSION_LATEST: str = "2026-07-28"
 /// Legacy stateful MCP specification revisions supported for interoperability.
-pub const PROTOCOL_VERSION_2025_11_25: str = "2025-11-25";
-pub const PROTOCOL_VERSION_2025_06_18: str = "2025-06-18";
-pub const PROTOCOL_VERSION_2025_03_26: str = "2025-03-26";
-pub const PROTOCOL_VERSION_2024_11_05: str = "2024-11-05";
+pub const PROTOCOL_VERSION_2025_11_25: str = "2025-11-25"
+pub const PROTOCOL_VERSION_2025_06_18: str = "2025-06-18"
+pub const PROTOCOL_VERSION_2025_03_26: str = "2025-03-26"
+pub const PROTOCOL_VERSION_2024_11_05: str = "2024-11-05"
 
 /// Wire architecture era for an MCP revision.
 @derive(Copy, std.Eq, std.Show)
@@ -61,7 +61,7 @@ pub fn protocol_era(version: str) -> Option<ProtocolEra> {
 ///
 /// Per the MCP specification, if the client's requested version is supported,
 /// echo it back; otherwise respond with the server's latest supported version
-/// (stateful revisions only when `allow_stateless` is false).
+/// (stateful revisions only).
 pub fn negotiate_initialize_version(requested: str) -> str {
     if requested == PROTOCOL_VERSION_2025_11_25
         || requested == PROTOCOL_VERSION_2025_06_18
@@ -71,6 +71,23 @@ pub fn negotiate_initialize_version(requested: str) -> str {
         return requested.clone()
     }
     PROTOCOL_VERSION_2025_11_25
+}
+
+/// Negotiates a protocol version for a legacy `initialize` handshake against `supported`.
+///
+/// Prefers `requested` if it is both stateful and listed in `supported`; otherwise picks the
+/// first stateful revision in `supported` (newest first by convention), falling back to
+/// `negotiate_initialize_version(requested)` when `supported` has no stateful revisions.
+pub fn negotiate_initialize_version_from(requested: str, supported: [str]) -> str {
+    if is_version_in(requested, supported) && (protocol_era(requested) is .Some(.Stateful)) {
+        return requested.clone()
+    }
+    for v in supported {
+        if protocol_era(v) is .Some(.Stateful) {
+            return v.clone()
+        }
+    }
+    negotiate_initialize_version(requested)
 }
 
 /// Returns `true` if `requested` matches any version in `supported`.
@@ -88,114 +105,114 @@ pub fn is_version_in(requested: str, supported: [str]) -> bool {
 // =============================================================================
 
 // Lifecycle & discovery
-pub const METHOD_SERVER_DISCOVER: str = "server/discover";
-pub const METHOD_INITIALIZE: str = "initialize";
-pub const METHOD_NOTIFICATIONS_INITIALIZED: str = "notifications/initialized";
-pub const METHOD_PING: str = "ping";
+pub const METHOD_SERVER_DISCOVER: str = "server/discover"
+pub const METHOD_INITIALIZE: str = "initialize"
+pub const METHOD_NOTIFICATIONS_INITIALIZED: str = "notifications/initialized"
+pub const METHOD_PING: str = "ping"
 
 // Core cancellation & progress
-pub const METHOD_NOTIFICATIONS_CANCELLED: str = "notifications/cancelled";
-pub const METHOD_NOTIFICATIONS_PROGRESS: str = "notifications/progress";
+pub const METHOD_NOTIFICATIONS_CANCELLED: str = "notifications/cancelled"
+pub const METHOD_NOTIFICATIONS_PROGRESS: str = "notifications/progress"
 
 // Tools
-pub const METHOD_TOOLS_LIST: str = "tools/list";
-pub const METHOD_TOOLS_CALL: str = "tools/call";
-pub const METHOD_NOTIFICATIONS_TOOLS_LIST_CHANGED: str = "notifications/tools/list_changed";
+pub const METHOD_TOOLS_LIST: str = "tools/list"
+pub const METHOD_TOOLS_CALL: str = "tools/call"
+pub const METHOD_NOTIFICATIONS_TOOLS_LIST_CHANGED: str = "notifications/tools/list_changed"
 
 // Resources
-pub const METHOD_RESOURCES_LIST: str = "resources/list";
-pub const METHOD_RESOURCES_TEMPLATES_LIST: str = "resources/templates/list";
-pub const METHOD_RESOURCES_READ: str = "resources/read";
-pub const METHOD_RESOURCES_SUBSCRIBE: str = "resources/subscribe";
-pub const METHOD_RESOURCES_UNSUBSCRIBE: str = "resources/unsubscribe";
-pub const METHOD_NOTIFICATIONS_RESOURCES_UPDATED: str = "notifications/resources/updated";
-pub const METHOD_NOTIFICATIONS_RESOURCES_LIST_CHANGED: str = "notifications/resources/list_changed";
+pub const METHOD_RESOURCES_LIST: str = "resources/list"
+pub const METHOD_RESOURCES_TEMPLATES_LIST: str = "resources/templates/list"
+pub const METHOD_RESOURCES_READ: str = "resources/read"
+pub const METHOD_RESOURCES_SUBSCRIBE: str = "resources/subscribe"
+pub const METHOD_RESOURCES_UNSUBSCRIBE: str = "resources/unsubscribe"
+pub const METHOD_NOTIFICATIONS_RESOURCES_UPDATED: str = "notifications/resources/updated"
+pub const METHOD_NOTIFICATIONS_RESOURCES_LIST_CHANGED: str = "notifications/resources/list_changed"
 
 // Prompts
-pub const METHOD_PROMPTS_LIST: str = "prompts/list";
-pub const METHOD_PROMPTS_GET: str = "prompts/get";
-pub const METHOD_NOTIFICATIONS_PROMPTS_LIST_CHANGED: str = "notifications/prompts/list_changed";
+pub const METHOD_PROMPTS_LIST: str = "prompts/list"
+pub const METHOD_PROMPTS_GET: str = "prompts/get"
+pub const METHOD_NOTIFICATIONS_PROMPTS_LIST_CHANGED: str = "notifications/prompts/list_changed"
 
 // Completions
-pub const METHOD_COMPLETION_COMPLETE: str = "completion/complete";
+pub const METHOD_COMPLETION_COMPLETE: str = "completion/complete"
 
 // Logging
-pub const METHOD_LOGGING_SET_LEVEL: str = "logging/setLevel";
-pub const METHOD_NOTIFICATIONS_MESSAGE: str = "notifications/message";
+pub const METHOD_LOGGING_SET_LEVEL: str = "logging/setLevel"
+pub const METHOD_NOTIFICATIONS_MESSAGE: str = "notifications/message"
 
 // Stateless subscriptions (2026-07-28)
-pub const METHOD_SUBSCRIPTIONS_LISTEN: str = "subscriptions/listen";
+pub const METHOD_SUBSCRIPTIONS_LISTEN: str = "subscriptions/listen"
 
 // Client-facing server requests (legacy stateful + MRTR payload kinds)
-pub const METHOD_ROOTS_LIST: str = "roots/list";
-pub const METHOD_NOTIFICATIONS_ROOTS_LIST_CHANGED: str = "notifications/roots/list_changed";
-pub const METHOD_SAMPLING_CREATE_MESSAGE: str = "sampling/createMessage";
-pub const METHOD_ELICITATION_CREATE: str = "elicitation/create";
-pub const METHOD_NOTIFICATIONS_ELICITATION_COMPLETE: str = "notifications/elicitation/complete";
+pub const METHOD_ROOTS_LIST: str = "roots/list"
+pub const METHOD_NOTIFICATIONS_ROOTS_LIST_CHANGED: str = "notifications/roots/list_changed"
+pub const METHOD_SAMPLING_CREATE_MESSAGE: str = "sampling/createMessage"
+pub const METHOD_ELICITATION_CREATE: str = "elicitation/create"
+pub const METHOD_NOTIFICATIONS_ELICITATION_COMPLETE: str = "notifications/elicitation/complete"
 
 // Tasks (2025-11-25 experimental core + 2026-07-28 extension)
-pub const EXTENSION_TASKS: str = "io.modelcontextprotocol/tasks";
-pub const METHOD_TASKS_GET: str = "tasks/get";
-pub const METHOD_TASKS_RESULT: str = "tasks/result";
-pub const METHOD_TASKS_LIST: str = "tasks/list";
-pub const METHOD_TASKS_UPDATE: str = "tasks/update";
-pub const METHOD_TASKS_CANCEL: str = "tasks/cancel";
-pub const METHOD_NOTIFICATIONS_TASKS_STATUS: str = "notifications/tasks/status";
+pub const EXTENSION_TASKS: str = "io.modelcontextprotocol/tasks"
+pub const METHOD_TASKS_GET: str = "tasks/get"
+pub const METHOD_TASKS_RESULT: str = "tasks/result"
+pub const METHOD_TASKS_LIST: str = "tasks/list"
+pub const METHOD_TASKS_UPDATE: str = "tasks/update"
+pub const METHOD_TASKS_CANCEL: str = "tasks/cancel"
+pub const METHOD_NOTIFICATIONS_TASKS_STATUS: str = "notifications/tasks/status"
 
 // =============================================================================
 // HTTP transport headers (lowercase canonical names plus wire casing constants)
 // =============================================================================
 
-pub const HEADER_MCP_METHOD: str = "Mcp-Method";
-pub const HEADER_MCP_NAME: str = "Mcp-Name";
-pub const HEADER_MCP_SESSION_ID: str = "Mcp-Session-Id";
-pub const HEADER_MCP_PROTOCOL_VERSION: str = "MCP-Protocol-Version";
-pub const HEADER_LAST_EVENT_ID: str = "Last-Event-ID";
-pub const HEADER_ACCEPT: str = "Accept";
-pub const HEADER_CONTENT_TYPE: str = "Content-Type";
-pub const HEADER_ORIGIN: str = "Origin";
+pub const HEADER_MCP_METHOD: str = "Mcp-Method"
+pub const HEADER_MCP_NAME: str = "Mcp-Name"
+pub const HEADER_MCP_SESSION_ID: str = "Mcp-Session-Id"
+pub const HEADER_MCP_PROTOCOL_VERSION: str = "MCP-Protocol-Version"
+pub const HEADER_LAST_EVENT_ID: str = "Last-Event-ID"
+pub const HEADER_ACCEPT: str = "Accept"
+pub const HEADER_CONTENT_TYPE: str = "Content-Type"
+pub const HEADER_ORIGIN: str = "Origin"
 
-pub const MEDIA_TYPE_JSON: str = "application/json";
-pub const MEDIA_TYPE_SSE: str = "text/event-stream";
+pub const MEDIA_TYPE_JSON: str = "application/json"
+pub const MEDIA_TYPE_SSE: str = "text/event-stream"
 
 // =============================================================================
 // `_meta` envelope keys
 // =============================================================================
 
-pub const META_PROTOCOL_VERSION: str = "io.modelcontextprotocol/protocolVersion";
-pub const META_CLIENT_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities";
-pub const META_CLIENT_INFO: str = "io.modelcontextprotocol/clientInfo";
-pub const META_SERVER_CAPABILITIES: str = "io.modelcontextprotocol/serverCapabilities";
-pub const META_LOG_LEVEL: str = "io.modelcontextprotocol/logLevel";
-pub const META_PROGRESS_TOKEN: str = "progressToken";
-pub const META_RELATED_TASK: str = "io.modelcontextprotocol/related-task";
-pub const META_SESSION_ID: str = "io.modelcontextprotocol/sessionId";
+pub const META_PROTOCOL_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+pub const META_CLIENT_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+pub const META_CLIENT_INFO: str = "io.modelcontextprotocol/clientInfo"
+pub const META_SERVER_CAPABILITIES: str = "io.modelcontextprotocol/serverCapabilities"
+pub const META_LOG_LEVEL: str = "io.modelcontextprotocol/logLevel"
+pub const META_PROGRESS_TOKEN: str = "progressToken"
+pub const META_RELATED_TASK: str = "io.modelcontextprotocol/related-task"
+pub const META_SESSION_ID: str = "io.modelcontextprotocol/sessionId"
 
 // =============================================================================
 // MCP error codes (JSON-RPC 2.0 standard + MCP reserved server range)
 // =============================================================================
 
 /// Standard JSON-RPC 2.0: invalid JSON received.
-pub const ERR_PARSE_ERROR: i32 = jsonrpc.ERR_PARSE_ERROR;
+pub const ERR_PARSE_ERROR: i32 = jsonrpc.ERR_PARSE_ERROR
 /// Standard JSON-RPC 2.0: invalid Request object.
-pub const ERR_INVALID_REQUEST: i32 = jsonrpc.ERR_INVALID_REQUEST;
+pub const ERR_INVALID_REQUEST: i32 = jsonrpc.ERR_INVALID_REQUEST
 /// Standard JSON-RPC 2.0: method does not exist or capability not enabled.
-pub const ERR_METHOD_NOT_FOUND: i32 = jsonrpc.ERR_METHOD_NOT_FOUND;
+pub const ERR_METHOD_NOT_FOUND: i32 = jsonrpc.ERR_METHOD_NOT_FOUND
 /// Standard JSON-RPC 2.0: invalid method parameter(s).
-pub const ERR_INVALID_PARAMS: i32 = jsonrpc.ERR_INVALID_PARAMS;
+pub const ERR_INVALID_PARAMS: i32 = jsonrpc.ERR_INVALID_PARAMS
 /// Standard JSON-RPC 2.0: internal JSON-RPC error.
-pub const ERR_INTERNAL_ERROR: i32 = jsonrpc.ERR_INTERNAL_ERROR;
+pub const ERR_INTERNAL_ERROR: i32 = jsonrpc.ERR_INTERNAL_ERROR
 
 /// MCP extension: connection closed before response.
-pub const ERR_CONNECTION_CLOSED: i32 = -32000i32;
+pub const ERR_CONNECTION_CLOSED: i32 = -32000i32
 /// MCP extension: request timed out.
-pub const ERR_REQUEST_TIMEOUT: i32 = -32001i32;
+pub const ERR_REQUEST_TIMEOUT: i32 = -32001i32
 /// MCP extension: resource URI not found (used by 2025-11-25 and earlier).
-pub const ERR_RESOURCE_NOT_FOUND: i32 = -32002i32;
+pub const ERR_RESOURCE_NOT_FOUND: i32 = -32002i32
 /// MCP extension: requested protocol version is not supported by the server.
-pub const ERR_UNSUPPORTED_PROTOCOL_VERSION: i32 = -32003i32;
+pub const ERR_UNSUPPORTED_PROTOCOL_VERSION: i32 = -32003i32
 /// MCP extension: server requires URL-mode elicitation before proceeding.
-pub const ERR_URL_ELICITATION_REQUIRED: i32 = -32042i32;
+pub const ERR_URL_ELICITATION_REQUIRED: i32 = -32042i32
 
 /// Structured MCP protocol error convertible directly to a `jsonrpc.RpcError`.
 @derive(std.Eq, std.Show)

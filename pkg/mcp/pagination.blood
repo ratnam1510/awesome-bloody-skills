@@ -2,9 +2,9 @@
 namespace mcp;
 
 /// Default page size applied when callers pass `page_size == 0`.
-pub const DEFAULT_PAGE_SIZE: u64 = 100u64;
+pub const DEFAULT_PAGE_SIZE: u64 = 100u64
 
-priv const CURSOR_PREFIX: str = "mcp:offset:";
+priv const CURSOR_PREFIX: str = "mcp:offset:"
 
 /// Encodes an integer list offset into an opaque MCP cursor string.
 pub fn encode_offset_cursor(offset: u64) -> str {

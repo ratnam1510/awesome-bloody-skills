@@ -23,3 +23,44 @@ test "parse_http_request handles headers, query stripping, partial bodies, and r
     assert text.contains("Content-Length: 11\r\n")
     assert text.ends_with("\r\n\r\n{\"ok\":true}")
 }
+
+test "parse_http_request rejects oversized Content-Length, overflow, and chunked TE" {
+    // Escaped error JSON remains valid even with quotes and newlines
+    let err_json = encode_http_error_json(mcp.ERR_INVALID_REQUEST, "bad \"header\"\nline")
+    let edoc = std.json.Doc.parse(err_json)?
+    assert edoc.root().get("error") is .Some(e) && e.get("message") is .Some(m) && m.as_str() == .Some("bad \"header\"\nline")
+
+    // Overflowing Content-Length fails cleanly instead of trapping
+    let huge = "POST /mcp HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n"
+    let huge_code = try {
+        let _ = parse_http_request(std.bytes.of_str(huge))?
+        0i32
+    } catch {
+        e => e.code,
+    }
+    assert huge_code == 413i32
+
+    // Content-Length above max fails immediately with 413 sentinel
+    let over = "POST /mcp HTTP/1.1\r\nContent-Length: 100\r\n\r\n"
+    let over_code = try {
+        let _ = parse_http_request_with_max(std.bytes.of_str(over), 32u64)?
+        0i32
+    } catch {
+        e => e.code,
+    }
+    assert over_code == 413i32
+
+    // Transfer-Encoding: chunked is rejected with 501 sentinel
+    let chunked = "POST /mcp HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    let te_code = try {
+        let _ = parse_http_request(std.bytes.of_str(chunked))?
+        0i32
+    } catch {
+        e => e.code,
+    }
+    assert te_code == 501i32
+
+    // Unmapped common HTTP status codes produce proper reason phrases
+    let resp501 = encode_http_response(mcp.HttpResponse.empty(501u16)).to_str()?
+    assert resp501.starts_with("HTTP/1.1 501 Not Implemented\r\n")
+}

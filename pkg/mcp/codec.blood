@@ -180,6 +180,68 @@ pub fn write_implementation(mut w: std.json.Writer, info: Implementation) {
     w.end_object()
 }
 
+priv fn decode_icon(node: std.json.DocNode) -> Option<Icon> {
+    if !node.is_object() {
+        return .None
+    }
+    let src = match opt_str(node, "src") {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    let sizes: Vec<str> = []
+    if node.get("sizes") is .Some(sn) {
+        if sn.is_array() {
+            let it = sn.elems()
+            loop {
+                match it.next(sn) {
+                    .Some(item) => {
+                        if item.as_str() is .Some(s) {
+                            sizes.push(s)
+                        }
+                    }
+                    .None => break,
+                }
+            }
+        }
+    }
+    let theme: Option<IconTheme> = match opt_str(node, "theme") {
+        .Some(t) => if t == "light" {
+            .Some(.Light)
+        } else if t == "dark" {
+            .Some(.Dark)
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+    Option.Some(Icon {
+        src,
+        mime_type: opt_str(node, "mimeType"),
+        sizes,
+        theme,
+    })
+}
+
+priv fn decode_icons(node: std.json.DocNode) -> Vec<Icon> {
+    let icons: Vec<Icon> = []
+    if node.get("icons") is .Some(arr) {
+        if arr.is_array() {
+            let it = arr.elems()
+            loop {
+                match it.next(arr) {
+                    .Some(item) => {
+                        if decode_icon(item) is .Some(ic) {
+                            icons.push(ic)
+                        }
+                    }
+                    .None => break,
+                }
+            }
+        }
+    }
+    icons
+}
+
 pub fn decode_implementation(node: std.json.DocNode) -> Implementation fails { Error } {
     require_object(node, "Implementation")?
     Implementation {
@@ -188,7 +250,7 @@ pub fn decode_implementation(node: std.json.DocNode) -> Implementation fails { E
         title: opt_str(node, "title"),
         description: opt_str(node, "description"),
         website_url: opt_str(node, "websiteUrl"),
-        icons: [],
+        icons: decode_icons(node),
     }
 }
 

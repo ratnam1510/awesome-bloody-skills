@@ -35,6 +35,14 @@ impl mcp.Handler for DemoHandler {
                 .None => "",
             }
             st.queue_log(ctx.effective_log_level, .Info, .Some("echo"), "\"serving echo\"")
+            if ctx.progress_token is .Some(pt) {
+                st.queue_progress(mcp.ProgressParams {
+                    progress_token: pt.clone(),
+                    progress: 1.0,
+                    total: .Some(1.0),
+                    message: .Some("echoed"),
+                })
+            }
             let w = std.json.Writer.new()
             w.begin_object()
             w.field_str("echoed", message)
@@ -43,6 +51,35 @@ impl mcp.Handler for DemoHandler {
             return mcp.CallOutcome.Result {
                 result: mcp.CallToolResult.structured([mcp.ContentBlock.text(message)], w.finish()),
             }
+        }
+        if params.name == "confirm" {
+            if params.mrtr is .Some(cont) {
+                return mcp.CallOutcome.text("confirmed:${cont.request_state}")
+            }
+            return mcp.CallOutcome.InputRequired {
+                input: mcp.InputRequiredResult {
+                    request_state: "echo-confirm-1",
+                    input_requests: [
+                        mcp.InputRequest {
+                            id: "confirm-1",
+                            method: mcp.METHOD_ELICITATION_CREATE,
+                            params_json: "{\"message\":\"Proceed?\",\"mode\":\"form\",\"requestedSchema\":{\"type\":\"object\"}}",
+                        },
+                    ],
+                },
+            }
+        }
+        if params.name == "async_echo" {
+            let doc = std.json.Doc.parse(params.arguments_json) catch {
+                std.json.Bad { .. } => fail mcp.Error.invalid_params("arguments must be valid JSON"),
+            }
+            let message = match doc.root().get("message") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            let task = st.tasks.create("2026-12-22T00:00:00Z", .Some(30_000u64), .Some(200u64), .Some("queued: $message"))
+            st.queue_task_status(task)
+            return mcp.CallOutcome.TaskCreated { task: mcp.CreateTaskResult { task } }
         }
         fail mcp.Error.invalid_params("unknown tool: ${params.name}")
     }
@@ -145,6 +182,21 @@ priv fn build_catalog() -> mcp.Catalog {
                     read_only_hint: .Some(true),
                     idempotent_hint: .Some(true),
                 }),
+        )
+        .add_tool(
+            mcp.Tool.new("confirm", "Demonstrate Multi Round-Trip input_required flow")
+                .with_title("Confirm")
+                .with_input_schema(mcp.SchemaBuilder.object().no_additional_properties().build()),
+        )
+        .add_tool(
+            mcp.Tool.new("async_echo", "Create an async echo task")
+                .with_title("Async Echo")
+                .with_input_schema(
+                    mcp.SchemaBuilder.object()
+                        .string_prop("message", "Text to queue", true)
+                        .no_additional_properties()
+                        .build(),
+                ),
         )
         .add_resource(
             mcp.Resource.new("mem://info", "info"),

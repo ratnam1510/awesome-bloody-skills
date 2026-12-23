@@ -3,6 +3,7 @@ namespace mcp;
 priv struct TestHandler {
     priv initialized_count: u64 = 0u64,
     priv last_task_update: str = "",
+    priv last_client_response: str = "",
 }
 
 impl Handler for TestHandler {
@@ -191,6 +192,10 @@ impl Handler for TestHandler {
     fn on_initialized(mut h: TestHandler, mut st: ServerState) {
         h.initialized_count += 1u64
     }
+
+    fn on_client_response(mut h: TestHandler, mut st: ServerState, response_json: str) {
+        h.last_client_response = response_json.clone()
+    }
 }
 
 priv fn make_full_server() -> Server<TestHandler> {
@@ -232,6 +237,22 @@ test "schema validator enforces required, types, ranges, enums, and additionalPr
 
     let bad_int = try { validate_json_schema(schema, "{\"name\":\"ok\",\"count\":1.5}")?; false } catch { Error { .. } => true }
     assert bad_int
+
+    // Unknown schema `type` fails validation rather than silently passing
+    let bad_type = try { validate_json_schema("{\"type\":\"str\"}", "\"hi\"")?; false } catch { Error { .. } => true }
+    assert bad_type
+
+    // minLength/maxLength count Unicode code points, not UTF-8 bytes ("é" is 1 char, 2 bytes)
+    validate_json_schema("{\"type\":\"string\",\"minLength\":2,\"maxLength\":2}", "\"éé\"")?
+    let too_long = try { validate_json_schema("{\"type\":\"string\",\"maxLength\":1}", "\"éé\"")?; false } catch { Error { .. } => true }
+    assert too_long
+
+    // SchemaBuilder.build_checked rejects invalid raw_prop JSON
+    let bad_raw = try {
+        let _ = SchemaBuilder.object().raw_prop("x", "{not json", false).build_checked()?
+        false
+    } catch { Error { .. } => true }
+    assert bad_raw
 }
 
 test "pagination cursor round-trip and bounds" {
@@ -352,4 +373,53 @@ test "batch payload processes requests and skips notifications" {
     let doc = std.json.Doc.parse(batch.response_json ?? "[]")?
     assert doc.root().is_array()
     assert doc.root().len() == 2
+}
+
+test "client responses invoke on_client_response and enforce_initialize guards stateful era" {
+    let srv = make_full_server()
+    srv.state.client_capabilities = ClientCapabilities {
+        roots: .Some(RootsCap { list_changed: true }),
+    }
+    let req_id = srv.state.queue_roots_list_request()?
+    let _ = srv.state.drain_outbox()
+    let resp = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"roots\":[]}}")
+    assert resp.response_json is .None
+    assert srv.handler.last_client_response.contains("\"roots\"")
+    assert !srv.state.complete_server_request(req_id)
+
+    // enforce_initialize respects custom supported_versions and rejects stateful bypass via _meta
+    let caps = ServerCapabilities { tools: .Some(ListChangedCap { list_changed: false }) }
+    let strict_cfg = ServerConfig {
+        supported_versions: [PROTOCOL_VERSION_LATEST, PROTOCOL_VERSION_2025_03_26],
+        enforce_initialize: true,
+        ..ServerConfig.new(Implementation.new("strict", "0.1.0"), caps)
+    }
+    let strict = Server.new(strict_cfg, TestHandler {})
+
+    // notifications/initialized before initialize is ignored under enforce_initialize
+    let _ = strict.handle_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+    assert strict.state.phase is .Uninitialized
+
+    // Stateful version in _meta.protocolVersion does NOT bypass initialize
+    let blocked = strict.handle_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2025-03-26\"}}}")
+    let bd = std.json.Doc.parse(blocked.response_json ?? "{}")?
+    assert bd.root().get("error") is .Some(_)
+
+    // Stateless 2026-07-28 proceeds without initialize
+    let stateless_ok = strict.handle_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}")
+    let sd = std.json.Doc.parse(stateless_ok.response_json ?? "{}")?
+    assert sd.root().get("result") is .Some(_)
+
+    // initialize negotiates from configured supported_versions (falls back to 2025-03-26, not 2025-11-25)
+    let init = strict.handle_text("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}")
+    let idoc = std.json.Doc.parse(init.response_json ?? "{}")?
+    assert idoc.root().get("result") is .Some(r) && r.get("protocolVersion") is .Some(v) && v.as_str() == .Some("2025-03-26")
+
+    // tasks/cancel preserves existing timestamp rather than writing "cancelled"
+    let task = srv.state.tasks.create("2026-12-22T01:02:03Z", .None, .None, .None)
+    let cancel = srv.handle_text("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tasks/cancel\",\"params\":{\"taskId\":\"${task.task_id}\"}}")
+    let cdoc = std.json.Doc.parse(cancel.response_json ?? "{}")?
+    assert cdoc.root().get("result") is .Some(r)
+        && r.get("status") is .Some(s) && s.as_str() == .Some("cancelled")
+        && r.get("lastUpdatedAt") is .Some(ts) && ts.as_str() == .Some("2026-12-22T01:02:03Z")
 }

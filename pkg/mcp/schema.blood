@@ -94,9 +94,9 @@ priv fn validate_node(
         }
     }
 
-    // String constraints
+    // String constraints (JSON Schema counts Unicode code points, not UTF-8 bytes)
     if value.as_str() is .Some(s) {
-        let len = s.len()
+        let len = count_code_points(s)
         if schema.get("minLength") is .Some(mn) {
             if mn.as_u64() is .Some(min_len) {
                 if len < min_len {
@@ -225,6 +225,17 @@ priv fn validate_node(
     }
 }
 
+priv fn count_code_points(s: str) -> u64 {
+    let count: u64 = 0u64
+    for b in std.bytes.of_str(s) {
+        // In UTF-8, continuation bytes match 10xxxxxx (0x80..0xBF); all others start a scalar.
+        if (b & 192u8) != 128u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
 priv fn matches_schema_type(want: str, value: std.json.DocNode) -> bool {
     if want == "string" { return value.is_str() }
     if want == "boolean" { return value.is_bool() }
@@ -244,7 +255,7 @@ priv fn matches_schema_type(want: str, value: std.json.DocNode) -> bool {
         }
         return false
     }
-    true
+    false
 }
 
 // =============================================================================
@@ -366,6 +377,38 @@ priv fn add_prop(
     }
     props.push((move name, move prop_json))
     SchemaBuilder { props, required: req, additional_properties: b.additional_properties }
+}
+
+/// Builds the JSON Schema string, failing if any `raw_prop` contains invalid JSON.
+pub fn SchemaBuilder.build_checked(b: SchemaBuilder) -> str fails { Error } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("type", "object")
+    if !b.props.is_empty() {
+        w.key("properties")
+        w.begin_object()
+        for p in b.props {
+            try {
+                w.field_raw(p.0, p.1)?
+            } catch {
+                std.json.Bad { .. } => fail Error.internal_error("invalid JSON schema for property '${p.0}'"),
+            }
+        }
+        w.end_object()
+    }
+    if !b.required.is_empty() {
+        w.key("required")
+        w.begin_array()
+        for r in b.required {
+            w.str(r)
+        }
+        w.end_array()
+    }
+    if b.additional_properties is .Some(ap) {
+        w.field_bool("additionalProperties", ap)
+    }
+    w.end_object()
+    w.finish()
 }
 
 pub fn SchemaBuilder.build(b: SchemaBuilder) -> str {

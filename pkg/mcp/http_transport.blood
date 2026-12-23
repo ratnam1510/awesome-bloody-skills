@@ -98,6 +98,11 @@ pub fn HttpConfig.default() -> HttpConfig {
 }
 
 /// In-memory session registry tracking active `Mcp-Session-Id` values.
+///
+/// NOTE: `create()` produces sequential IDs (`mcp-sess-1`, ...) suitable for deterministic
+/// tests and local sans-I/O use. Because `pkg/mcp` is capability-free (`caps: []`), production
+/// deployments should generate unpredictable CSPRNG IDs at the host boundary and register them
+/// via `create_with_id` / `register`.
 @derive(std.Eq, std.Show)
 pub struct SessionStore {
     priv session_ids: Vec<str> = [],
@@ -112,6 +117,14 @@ pub fn SessionStore.create(mut s: SessionStore) -> str {
     let id = "mcp-sess-${s.next_seq}"
     s.next_seq += 1u64
     s.session_ids.push(id.clone())
+    id
+}
+
+/// Registers a caller-supplied session ID (e.g. CSPRNG token from `std.sys.Random`).
+pub fn SessionStore.create_with_id(mut s: SessionStore, move id: str) -> str {
+    if !s.exists(id) {
+        s.session_ids.push(id.clone())
+    }
     id
 }
 
@@ -143,11 +156,17 @@ pub fn SessionStore.len(s: SessionStore) -> u64 {
 }
 
 /// Sans-I/O Streamable HTTP transport wrapper around an MCP `Server<H>`.
+///
+/// NOTE: Manages a single `Server<H>` state shared across sessions (suitable for single-session
+/// or stateless deployments). Outbound notifications produced by non-SSE `POST` requests are
+/// buffered in `pending_sse` and delivered on the next `GET` SSE stream.
 pub struct StreamableHttp<H: Handler> {
     pub config: HttpConfig,
     pub server: Server<H>,
     pub sessions: SessionStore = SessionStore.new(),
     pub events: EventStore,
+    /// Buffered `(stream_id, message_json)` notifications from non-SSE POSTs awaiting `GET`.
+    priv pending_sse: Vec<(str, str)> = [],
 }
 
 pub fn StreamableHttp.new<H: Handler>(move http_config: HttpConfig, move server: Server<H>) -> StreamableHttp<H> {
@@ -160,13 +179,23 @@ pub fn StreamableHttp.handle<H: Handler>(
     mut transport: StreamableHttp<H>,
     req: HttpRequest,
 ) -> HttpResponse {
+    let origin_opt = req.header(HEADER_ORIGIN)
+    let is_options = req.method == "OPTIONS"
+    let resp = dispatch_http(mut transport, req, origin_opt.clone())
+    apply_cors(move resp, origin_opt, transport.config.enable_cors, transport.config.allowed_origins, is_options)
+}
+
+priv fn dispatch_http<H: Handler>(
+    mut transport: StreamableHttp<H>,
+    req: HttpRequest,
+    origin_opt: Option<str>,
+) -> HttpResponse {
     // Path check
     if !transport.config.endpoint_path.is_empty() && req.path != transport.config.endpoint_path {
         return HttpResponse.json(404u16, error_body(ERR_INVALID_REQUEST, "MCP endpoint not found"))
     }
 
     // Origin validation (DNS-rebinding protection)
-    let origin_opt = req.header(HEADER_ORIGIN)
     if origin_opt is .Some(origin) {
         if !transport.config.allowed_origins.is_empty() && !is_origin_allowed(origin, transport.config.allowed_origins) {
             return HttpResponse.json(403u16, error_body(ERR_INVALID_REQUEST, "Forbidden origin"))
@@ -202,6 +231,41 @@ pub fn StreamableHttp.handle<H: Handler>(
     }
 
     HttpResponse.empty(405u16).with_header("Allow", "GET, POST, DELETE")
+}
+
+priv fn apply_cors(
+    move resp: HttpResponse,
+    origin_opt: Option<str>,
+    enable_cors: bool,
+    allowed_origins: [str],
+    is_options: bool,
+) -> HttpResponse {
+    if !enable_cors {
+        return resp
+    }
+    let out = match origin_opt {
+        .Some(origin) => {
+            if allowed_origins.is_empty() || is_origin_allowed(origin, allowed_origins) {
+                resp
+                    .with_header("Access-Control-Allow-Origin", origin.clone())
+                    .with_header("Vary", "Origin")
+            } else {
+                resp
+            }
+        }
+        .None => {
+            if allowed_origins.is_empty() {
+                resp.with_header("Access-Control-Allow-Origin", "*")
+            } else {
+                resp
+            }
+        }
+    }
+    if is_options {
+        out
+    } else {
+        out.with_header("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name")
+    }
 }
 
 priv fn handle_delete<H: Handler>(
@@ -249,6 +313,17 @@ priv fn handle_get<H: Handler>(
             body.push_str(encode_sse_event(.Some(ev.id.clone()), .Some(ev.event_type.clone()), ev.data, .None))
         }
     }
+    // Flush buffered notifications produced by prior non-SSE POSTs for this stream.
+    let remaining_pending: Vec<(str, str)> = []
+    for entry in transport.pending_sse {
+        if entry.0 == stream_id || entry.0 == "default" {
+            let eid = transport.events.store(stream_id.clone(), entry.1.clone())
+            body.push_str(encode_sse_event(.Some(eid), .Some("message"), entry.1, .None))
+        } else {
+            remaining_pending.push(entry.clone())
+        }
+    }
+    transport.pending_sse = remaining_pending
     for msg in transport.server.state.drain_outbox() {
         let eid = transport.events.store(stream_id.clone(), msg.clone())
         body.push_str(encode_sse_event(.Some(eid), .Some("message"), msg, .None))
@@ -309,8 +384,12 @@ priv fn handle_post<H: Handler>(
 
     let out = transport.server.handle_text(req.body)
 
-    // Allocate a session ID on successful legacy `initialize`
-    let issued_session: Option<str> = if transport.config.enable_sessions && is_init && out.response_json is .Some(_) {
+    // Allocate a session ID only when legacy `initialize` returns a JSON-RPC result (not an error).
+    let init_ok = match out.response_json {
+        .Some(rj) => is_jsonrpc_result(rj),
+        .None => false,
+    }
+    let issued_session: Option<str> = if transport.config.enable_sessions && is_init && init_ok {
         Option.Some(transport.sessions.create())
     } else {
         Option.None
@@ -321,8 +400,11 @@ priv fn handle_post<H: Handler>(
         .None => provided_session ?? "default",
     }
 
-    // Notification-only POST -> 202 Accepted
+    // Notification-only POST -> 202 Accepted (buffer any outbound notifications for GET SSE).
     if out.response_json is .None && !out.open_subscription_stream {
+        for msg in out.outbound_messages {
+            transport.pending_sse.push((stream_id.clone(), msg.clone()))
+        }
         let resp = HttpResponse.empty(202u16)
         return attach_session(move resp, issued_session)
     }
@@ -346,6 +428,9 @@ priv fn handle_post<H: Handler>(
         }
         HttpResponse.sse(200u16, body, out.open_subscription_stream)
     } else {
+        for msg in out.outbound_messages {
+            transport.pending_sse.push((stream_id.clone(), msg.clone()))
+        }
         let json_body = out.response_json ?? "{}"
         HttpResponse.json(200u16, json_body)
     }
@@ -367,6 +452,12 @@ priv fn attach_session(move resp: HttpResponse, issued: Option<str>) -> HttpResp
         .Some(sid) => resp.with_header(HEADER_MCP_SESSION_ID.clone(), sid.clone()),
         .None => resp,
     }
+}
+
+priv fn is_jsonrpc_result(body: str) -> bool {
+    let doc = try { std.json.Doc.parse(body)? } catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    root.is_object() && (root.get("result") is .Some(_)) && (root.get("error") is .None)
 }
 
 priv fn peek_body_method_and_name(body: str) -> (Option<str>, Option<str>) {
