@@ -156,3 +156,14 @@ test "task and completion codecs" {
     let cd = std.json.Doc.parse(cj)?
     assert cd.root().get("completion") is .Some(cm) && cm.get("total") is .Some(tot) && tot.as_u64() == .Some(2u64)
 }
+
+test "decode_implementation preserves icons metadata" {
+    let raw = "{\"name\":\"srv\",\"version\":\"1.0\",\"icons\":[{\"src\":\"https://example.com/i.png\",\"mimeType\":\"image/png\",\"sizes\":[\"64x64\"],\"theme\":\"dark\"}]}"
+    let doc = std.json.Doc.parse(raw)?
+    let info = decode_implementation(doc.root())?
+    assert info.icons.len() == 1
+    assert info.icons[0].src == "https://example.com/i.png"
+    assert info.icons[0].mime_type == .Some("image/png")
+    assert info.icons[0].sizes.len() == 1 && info.icons[0].sizes[0] == "64x64"
+    assert info.icons[0].theme is .Some(.Dark)
+}

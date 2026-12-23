@@ -5,7 +5,7 @@
 namespace mcp;
 
 /// Default maximum stdio message frame size (16 MiB).
-pub const DEFAULT_MAX_STDIO_FRAME_BYTES: u64 = 16_777_216u64;
+pub const DEFAULT_MAX_STDIO_FRAME_BYTES: u64 = 16_777_216u64
 
 /// Incremental newline-delimited frame decoder for MCP stdio streams.
 pub struct StdioFramer {
@@ -23,7 +23,8 @@ pub fn StdioFramer.with_max_frame_bytes(max_frame_bytes: u64) -> StdioFramer {
 
 /// Appends raw incoming bytes from stdin into the framing buffer.
 pub fn StdioFramer.push(mut f: StdioFramer, chunk: [u8]) fails { Error } {
-    if f.buf.len() + chunk.len() > f.max_frame_bytes * 2u64 {
+    let limit = std.u64.saturating_mul(f.max_frame_bytes, 2u64)
+    if std.u64.saturating_add(f.buf.len(), chunk.len()) > limit {
         fail Error.invalid_request("stdio receive buffer exceeded limit")
     }
     f.buf.push_bytes(chunk)
@@ -56,7 +57,7 @@ pub fn StdioFramer.next_frame(mut f: StdioFramer) -> Option<str> fails { Error }
             fail Error.invalid_request("stdio frame exceeded max_frame_bytes")
         }
         let line_end = if end > 0u64 && view[end - 1u64] == 13u8 { end - 1u64 } else { end }
-        let line_bytes = view[0..line_end]
+        let line_bytes: [u8] = view[0..line_end]
         let is_blank = for b in line_bytes {
             if b != 32u8 && b != 9u8 && b != 13u8 {
                 break false
@@ -86,7 +87,7 @@ pub fn StdioFramer.finish(mut f: StdioFramer) -> Option<str> fails { Error } {
         return .None
     }
     let line_end = if view[view.len() - 1u64] == 13u8 { view.len() - 1u64 } else { view.len() }
-    let line_bytes = view[0..line_end]
+    let line_bytes: [u8] = view[0..line_end]
     let is_blank = for b in line_bytes {
         if b != 32u8 && b != 9u8 && b != 13u8 {
             break false

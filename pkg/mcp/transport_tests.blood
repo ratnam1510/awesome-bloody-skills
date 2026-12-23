@@ -174,7 +174,93 @@ test "Streamable HTTP full stateful + stateless lifecycle" {
     })
     assert gone.status == 404u16
 
-    // OPTIONS CORS preflight
-    let opt = http.handle(HttpRequest { method: "OPTIONS", path: "/mcp" })
+    // OPTIONS CORS preflight includes Access-Control-Allow-Origin
+    let opt = http.handle(HttpRequest {
+        method: "OPTIONS",
+        path: "/mcp",
+        headers: [("Origin", "http://localhost:3000")],
+    })
     assert opt.status == 204u16
+    assert has_header(opt.headers, "Access-Control-Allow-Origin", "http://localhost:3000")
+}
+
+priv fn has_header(headers: [(str, str)], name: str, value: str) -> bool {
+    for h in headers {
+        if h.0 == name && h.1 == value {
+            return true
+        }
+    }
+    false
+}
+
+test "failed initialize does not allocate a session ID" {
+    let http = make_http_transport(HttpConfig.default())
+    let bad_init = http.handle(HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        headers: [("Accept", "application/json")],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+    })
+    assert bad_init.status == 200u16
+    assert bad_init.body.contains("\"error\"")
+    assert http.sessions.len() == 0u64
+}
+
+test "CORS headers apply to POST and disallowed origins omit Allow-Origin" {
+    let cfg = HttpConfig {
+        allowed_origins: ["http://localhost:3000"],
+        enable_cors: true,
+        ..HttpConfig.default()
+    }
+    let http = make_http_transport(cfg)
+    let ok = http.handle(HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        headers: [("Origin", "http://localhost:3000"), ("Accept", "application/json")],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+    })
+    assert ok.status == 200u16
+    assert has_header(ok.headers, "Access-Control-Allow-Origin", "http://localhost:3000")
+    assert has_header(ok.headers, "Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name")
+
+    let denied = http.handle(HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        headers: [("Origin", "https://evil.example"), ("Accept", "application/json")],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+    })
+    assert denied.status == 403u16
+    assert !has_header(denied.headers, "Access-Control-Allow-Origin", "https://evil.example")
+}
+
+test "outbound notifications from JSON-only POST are buffered for GET SSE" {
+    let http = make_http_transport(HttpConfig.default())
+    let call = http.handle(HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        headers: [("Accept", "application/json")],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ping_tool\",\"arguments\":{}}}",
+    })
+    assert call.status == 200u16
+    assert call.content_type == .Some(MEDIA_TYPE_JSON)
+
+    // Subsequent unrelated JSON POST does not leak buffered log notification
+    let ping = http.handle(HttpRequest {
+        method: "POST",
+        path: "/mcp",
+        headers: [("Accept", "application/json")],
+        body: "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}",
+    })
+    assert ping.status == 200u16
+    assert !ping.body.contains("notifications/message")
+
+    // GET SSE drains the buffered notification
+    let stream = http.handle(HttpRequest {
+        method: "GET",
+        path: "/mcp",
+        headers: [("Accept", "text/event-stream")],
+    })
+    assert stream.status == 200u16
+    assert stream.body.contains("notifications/message")
+    assert stream.body.contains("running")
 }

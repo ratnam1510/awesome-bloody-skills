@@ -152,12 +152,39 @@ pub fn Server.new<H: Handler>(move config: ServerConfig, move handler: H) -> Ser
     }
 }
 
-/// Dispatches a raw UTF-8 JSON-RPC 2.0 payload (single request, notification, or batch).
+priv fn try_handle_client_response<H: Handler>(mut srv: Server<H>, payload: [u8]) -> bool {
+    let resp_opt: Option<jsonrpc.Response> = try {
+        Option.Some(jsonrpc.parse_response_bytes(payload)?)
+    } catch {
+        jsonrpc.Error { .. } => Option.None,
+    }
+    if resp_opt is .Some(resp) {
+        let _ = srv.state.complete_server_request(resp.id)
+        let text_opt: Option<str> = try {
+            Option.Some(std.text.from_utf8_slice(payload)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        if text_opt is .Some(text) {
+            srv.handler.on_client_response(mut srv.state, text)
+        }
+        return true
+    }
+    false
+}
+
+/// Dispatches a raw UTF-8 JSON-RPC 2.0 payload (single request, notification, response, or batch).
 pub fn Server.handle_bytes<H: Handler>(mut srv: Server<H>, payload: [u8]) -> DispatchOutput {
     let incoming = try {
         jsonrpc.parse_incoming_bytes_with(payload, jsonrpc.Options.default())?
     } catch {
         jsonrpc.Error { code, message, data, .. } => {
+            if try_handle_client_response(mut srv, payload) {
+                return DispatchOutput {
+                    response_json: .None,
+                    outbound_messages: srv.state.drain_outbox(),
+                }
+            }
             let rpc_err = match data {
                 .Some(d) => try {
                     jsonrpc.RpcError.with_data_raw(code, message.clone(), d)?
@@ -182,6 +209,14 @@ pub fn Server.handle_bytes<H: Handler>(mut srv: Server<H>, payload: [u8]) -> Dis
 
     match incoming {
         .Single { item } => {
+            if item is .Invalid { .. } {
+                if try_handle_client_response(mut srv, payload) {
+                    return DispatchOutput {
+                        response_json: .None,
+                        outbound_messages: srv.state.drain_outbox(),
+                    }
+                }
+            }
             let res = dispatch_item(mut srv, item)
             DispatchOutput {
                 response_json: res.0,
@@ -291,6 +326,9 @@ priv fn handle_notification<H: Handler>(
 ) {
     let m = note.method
     if m == METHOD_NOTIFICATIONS_INITIALIZED {
+        if srv.state.config.enforce_initialize && !(srv.state.phase is .Initializing) {
+            return ()
+        }
         srv.state.phase = .Initialized
         srv.handler.on_initialized(mut srv.state)
         return ()
@@ -350,9 +388,11 @@ priv fn require_initialized(st: ServerState, ctx: RequestContext) fails { Error 
     if !st.config.enforce_initialize {
         return ()
     }
-    // Stateless 2026-07-28 requests are self-describing and never require `initialize`.
-    if ctx.meta.protocol_version is .Some(_) {
-        return ()
+    // Stateless 2026-07-28+ requests are self-describing and never require `initialize`.
+    if ctx.meta.protocol_version is .Some(pv) {
+        if protocol_era(pv) is .Some(.Stateless) {
+            return ()
+        }
     }
     if !(st.phase is .Initialized) {
         fail Error.invalid_request("server not initialized; send 'initialize' first")
@@ -381,7 +421,7 @@ priv fn handle_request<H: Handler>(
     if method == METHOD_INITIALIZE {
         let pj = req.params ?? fail Error.invalid_params("initialize requires params object")
         let params = decode_initialize_params(pj)?
-        let negotiated = negotiate_initialize_version(params.protocol_version)
+        let negotiated = negotiate_initialize_version_from(params.protocol_version, srv.state.config.supported_versions)
         srv.state.phase = .Initializing
         srv.state.negotiated_version = Option.Some(negotiated.clone())
         srv.state.client_capabilities = params.capabilities
@@ -615,7 +655,11 @@ priv fn handle_request<H: Handler>(
         }
         let pj = req.params ?? fail Error.invalid_params("tasks/cancel requires params")
         let task_id = decode_task_id_param(pj)?
-        let cancelled = srv.state.tasks.cancel(task_id, "cancelled", .Some("Cancelled by client"))?
+        let existing_ts = match srv.state.tasks.get(task_id) {
+            .Some(t) => t.last_updated_at.clone(),
+            .None => fail Error.invalid_params("unknown taskId: $task_id"),
+        }
+        let cancelled = srv.state.tasks.cancel(task_id, existing_ts, .Some("Cancelled by client"))?
         srv.state.queue_task_status(cancelled)
         return encode_task(cancelled)
     }

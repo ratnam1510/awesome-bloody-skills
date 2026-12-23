@@ -236,7 +236,7 @@ priv fn match_parts(
     if op_named(part.op) {
         let sep_b = if part.op is .Param { 59u8 } else { 38u8 } // ';' or '&'
         let end = find_expr_end(parts, pi, uri, pos)
-        let segment = uri[pos..end]
+        let segment: [u8] = uri[pos..end]
         let saved = captures.len()
         if parse_named_segment(segment, sep_b, part.vars, mut captures) {
             if match_parts(parts, pi + 1, uri, end, mut captures) {

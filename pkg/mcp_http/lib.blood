@@ -1,21 +1,53 @@
 /// Minimal-capability live HTTP/1.1 + SSE server adapter for `mcp.StreamableHttp<H>`.
 ///
 /// Uses only `std.sys.Net` (`caps: [.Net]`) — zero external HTTP/TLS dependencies, zero `.Fs`
-/// or `.Process` grants required. Suitable for local/internal MCP endpoints and sitting behind
-/// a TLS-terminating reverse proxy.
+/// or `.Process` grants required. Serves one connection sequentially per `accept` (no built-in
+/// thread pool); place behind a TLS-terminating reverse proxy for HTTPS or concurrent SSE clients.
 namespace mcp_http;
 
 /// Default maximum incoming HTTP request size (16 MiB).
-pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 16_777_216u64;
+pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 16_777_216u64
+
+/// Encodes a JSON-RPC 2.0 error response body with proper JSON string escaping.
+pub fn encode_http_error_json(code: i32, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_null("id")
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code.to_i64())
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
 
 /// Parses a complete raw HTTP/1.1 request message into `mcp.HttpRequest`.
 ///
-/// Returns `.None` when headers are still incomplete; fails with `mcp.Error` on malformed input.
+/// Returns `.None` when headers or body are still incomplete; fails with `mcp.Error` on
+/// malformed input, unsupported `Transfer-Encoding`, or oversized `Content-Length`.
 pub fn parse_http_request(raw: [u8]) -> Option<mcp.HttpRequest> fails { mcp.Error } {
+    parse_http_request_with_max(raw, DEFAULT_MAX_REQUEST_BYTES)?
+}
+
+/// Parses a complete raw HTTP/1.1 request message enforcing `max_request_bytes`.
+pub fn parse_http_request_with_max(
+    raw: [u8],
+    max_request_bytes: u64,
+) -> Option<mcp.HttpRequest> fails { mcp.Error } {
     let header_end: Option<u64> = find_crlf_crlf(raw)
     let split = match header_end {
         .Some(pos) => pos,
-        .None => return .None,
+        .None => {
+            if raw.len() > max_request_bytes {
+                fail mcp.Error.new(413i32, "HTTP headers exceeded maximum request size")
+            }
+            return .None
+        }
+    }
+    if split > max_request_bytes {
+        fail mcp.Error.new(413i32, "HTTP headers exceeded maximum request size")
     }
     let head_str = std.text.from_utf8_slice(raw[0..split]) catch {
         std.Malformed { .. } => fail mcp.Error.invalid_request("HTTP headers contain invalid UTF-8"),
@@ -38,6 +70,7 @@ pub fn parse_http_request(raw: [u8]) -> Option<mcp.HttpRequest> fails { mcp.Erro
 
     let headers: Vec<(str, str)> = []
     let content_len: u64 = 0u64
+    let seen_content_len = false
     let i: u64 = 1u64
     while i < lines.len() {
         let line = lines[i].trim()
@@ -50,22 +83,43 @@ pub fn parse_http_request(raw: [u8]) -> Option<mcp.HttpRequest> fails { mcp.Erro
             let val_raw = std.text.from_utf8_slice(lb[colon + 1u64..lb.len()]) catch {
                 std.Malformed { .. } => fail mcp.Error.invalid_request("invalid UTF-8 in HTTP header value"),
             }
+            let key_trimmed = key.trim()
+            let key_lower = lower_ascii(key_trimmed)
             let val = val_raw.trim()
-            if lower_ascii(key) == "content-length" {
-                content_len = try {
+            if key_lower == "transfer-encoding" {
+                let te = lower_ascii(val)
+                if !te.is_empty() && te != "identity" {
+                    fail mcp.Error.new(501i32, "Transfer-Encoding is not supported: $val")
+                }
+            }
+            if key_lower == "content-length" {
+                let parsed_len = try {
                     std.num.parse_u64(val)?
                 } catch {
                     std.Overflow { .. } => fail mcp.Error.invalid_request("invalid Content-Length header"),
                     std.Malformed { .. } => fail mcp.Error.invalid_request("invalid Content-Length header"),
                 }
+                if seen_content_len && parsed_len != content_len {
+                    fail mcp.Error.invalid_request("conflicting Content-Length headers")
+                }
+                if parsed_len > max_request_bytes {
+                    fail mcp.Error.new(413i32, "Content-Length exceeds maximum request size")
+                }
+                content_len = parsed_len
+                seen_content_len = true
             }
-            headers.push((key.trim(), val))
+            headers.push((key_trimmed, val))
         }
         i += 1u64
     }
 
     let body_start = split + 4u64
-    if raw.len() < body_start + content_len {
+    if content_len > max_request_bytes {
+        fail mcp.Error.new(413i32, "Content-Length exceeds maximum request size")
+    }
+    // Overflow-safe check: compare available bytes against content_len instead of adding.
+    let available = if raw.len() >= body_start { raw.len() - body_start } else { 0u64 }
+    if available < content_len {
         return .None
     }
     let body = if content_len == 0u64 {
@@ -163,7 +217,7 @@ pub fn handle_connection<H: mcp.Handler>(
     let buf = std.bytes.Bytes.with_capacity(16_384u64)
     let resp = loop {
         if buf.len() > DEFAULT_MAX_REQUEST_BYTES {
-            break mcp.HttpResponse.json(413u16, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Request too large\"}}")
+            break mcp.HttpResponse.json(413u16, encode_http_error_json(mcp.ERR_INVALID_REQUEST, "Request too large"))
         }
         let n = try {
             std.sys.Net.recv_upto(conn, mut buf, 65_536u64)?
@@ -181,7 +235,14 @@ pub fn handle_connection<H: mcp.Handler>(
             parse_http_request(buf.view_of())?
         } catch {
             e => {
-                break mcp.HttpResponse.json(400u16, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"${e.message}\"}}")
+                let status = if e.code == 413i32 {
+                    413u16
+                } else if e.code == 501i32 {
+                    501u16
+                } else {
+                    400u16
+                }
+                break mcp.HttpResponse.json(status, encode_http_error_json(mcp.ERR_INVALID_REQUEST, e.message))
             }
         }
         if parsed is .Some(req) {
@@ -238,7 +299,12 @@ priv fn reason_phrase(status: u16) -> str {
     if status == 404u16 { return "Not Found" }
     if status == 405u16 { return "Method Not Allowed" }
     if status == 406u16 { return "Not Acceptable" }
+    if status == 411u16 { return "Length Required" }
     if status == 413u16 { return "Payload Too Large" }
+    if status == 415u16 { return "Unsupported Media Type" }
+    if status == 429u16 { return "Too Many Requests" }
     if status == 500u16 { return "Internal Server Error" }
+    if status == 501u16 { return "Not Implemented" }
+    if status == 503u16 { return "Service Unavailable" }
     "OK"
 }
