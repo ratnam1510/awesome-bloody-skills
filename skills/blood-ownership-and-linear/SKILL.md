@@ -56,13 +56,13 @@ Handle every linear type once across BOTH normal and error exits:
 - **`bsqlite.Statement` (linear):** call `bsqlite.Statement.finish(move st, mut db)` on every path and handle ALL three outcomes: normal finish, `Failed(e)` (consumes `st`), and `WrongOwner(st)` (returns `st` for the owning DB). If the parent `Database` closed first, release with `bsqlite.Statement.release_closed(move st)`. For `RETURNING` writes, a yielded row is NOT a commit acknowledgment — `Done`, early `reset`, or `finish` completes the write once and runs autocommit deferred FK checks; always check its error.
 
 ```blood
-fn take_and_swap(mut items: Vec<str>, idx: u64, move next: str) -> str {
-    std.Vec.replace(mut items, idx, move next)
+fn take_and_swap(mut items: Vec<str>, idx: u64, move next: str) -> str fails { std.NotFound } {
+    std.Vec.replace(mut items, idx, move next)?
 }
 
-fn first_user_name(doc: std.json.Value, raw: std.bytes.Bytes, text: str) -> str fails { NotFound, std.Malformed } {
-    let .Some(user) = doc.get_view("user") else { fail .NotFound }
-    let .Some(_name) = user.get_view("name") else { fail .NotFound }
+fn first_user_name(doc: std.json.Value, raw: std.bytes.Bytes, text: str) -> str fails { std.NotFound, std.Malformed } {
+    let .Some(user) = doc.get_view("user") else { fail std.NotFound {} }
+    let .Some(_name) = user.get_view("name") else { fail std.NotFound {} }
     let _tail: view str = text[2..5]
     raw.to_str()?
 }

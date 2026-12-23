@@ -40,15 +40,16 @@ Use `race_ok` (never `race`) for redundant replica calls where a fast error from
 - **Shareable boundary:** workers reach only `shareable` services and state (`Mutex`, `Atomic`, `Shared`); non-shareable state fails `worker_violation`.
 
 ```blood
-fn bump_metric(m: std.sync.Shared<u64>) {
+fn bump_metric(move m: std.sync.Shared<std.sync.Mutex<u64>>) {
     std.sync.Shared.with_mutex(m) { mut count =>
         count += 1
     }
+    let _ = std.sync.Shared.release_mutex(move m)
 }
 
-fn spawn_bump(metrics: std.sync.Shared<u64>) -> () needs { std.tasks.Tasks } {
-    std.tasks.scope {
-        let t = std.tasks.fork { bump_metric(metrics.share()) }
+fn spawn_bump(metrics: std.sync.Shared<std.sync.Mutex<u64>>) -> () needs { std.tasks.Tasks } {
+    scope {
+        let t = fork { bump_metric(metrics.share()) }
         std.tasks.Task.join_ok(move t)
     }
 }
