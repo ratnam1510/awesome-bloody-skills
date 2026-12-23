@@ -1,0 +1,884 @@
+/// Pure-Blood MCP server exposing the Blood CLI and repository skill library over stdio.
+///
+/// Reuses `pkg/mcp` types, codecs, JSON Schema validation, RFC 6570 URI templates, pagination,
+/// `Catalog`, `ServerState`, and `StdioFramer` while declaring explicit `std.sys.Fs` and
+/// `std.sys.Process` capabilities (zero `unsafe`, zero FFI).
+namespace blood_dev_mcp;
+
+pub const DEFAULT_TIMEOUT_NS: u64 = 60_000_000_000u64
+pub const TEST_TIMEOUT_NS: u64 = 120_000_000_000u64
+pub const QUICK_TIMEOUT_NS: u64 = 30_000_000_000u64
+pub const GUIDE_TIMEOUT_NS: u64 = 15_000_000_000u64
+pub const MAX_SKILL_BYTES: u64 = 1_048_576u64
+
+pub struct SkillMeta {
+    pub name: str,
+    pub description: str,
+    pub path: str,
+}
+
+pub struct DevApp {
+    pub catalog: mcp.Catalog,
+    pub state: mcp.ServerState,
+    pub blood_bin: str = "blood",
+    pub python_bin: str = "python3",
+    pub skills_root: str = "skills",
+}
+
+pub fn DevApp.new(move blood_bin: str, move skills_root: str) -> DevApp {
+    let catalog = build_catalog()
+    let config = catalog
+        .to_config(mcp.Implementation.new("blood-dev-mcp", "0.1.0"))
+        .with_instructions(
+            "Blood developer MCP server exposing blood check/test/lint/map/show/guide, repository skills, and offline skill auditors.",
+        )
+    DevApp {
+        catalog,
+        state: mcp.ServerState.new(config),
+        blood_bin,
+        skills_root,
+    }
+}
+
+pub fn build_catalog() -> mcp.Catalog {
+    mcp.Catalog.new()
+        .add_tool(
+            mcp.Tool.new("blood_check", "Run `blood check` on a package, workspace, or file")
+                .with_title("Blood Check")
+                .with_input_schema(
+                    mcp.SchemaBuilder.object()
+                        .string_prop("cwd", "Working directory (default: '.')", false)
+                        .string_prop("target", "Optional package, path, or symbol target", false)
+                        .no_additional_properties()
+                        .build(),
+                )
+                .with_annotations(mcp.ToolAnnotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) }),
+        )
+        .add_tool(
+            mcp.Tool.new("blood_test", "Run `blood test` with optional substring filter")
+                .with_title("Blood Test")
+                .with_input_schema(
+                    mcp.SchemaBuilder.object()
+                        .string_prop("cwd", "Working directory (default: '.')", false)
+                        .string_prop("target", "Optional test target path or package", false)
+                        .string_prop("filter", "Optional -k substring filter", false)
+                        .no_additional_properties()
+                        .build(),
+                )
+                .with_annotations(mcp.ToolAnnotations { read_only_hint: .Some(true) }),
+        )
+        .add_tool(
+            mcp.Tool.new("blood_lint", "Run `blood lint` on a workspace, package, or file")
+                .with_title("Blood Lint")
+                .with_input_schema(
+                    mcp.SchemaBuilder.object()
+                        .string_prop("cwd", "Working directory (default: '.')", false)
+                        .string_prop("target", "Optional package or path target", false)
+                        .no_additional_properties()
+                        .build(),
+                )
+                .with_annotations(mcp.ToolAnnotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) }),
+        )
+        .add_tool(
+            mcp.Tool.new("blood_map", "Inspect typed signatures via `blood map --sig <pattern>`")
+                .with_title("Blood Map")
+                .with_input_schema(
+                    mcp.SchemaBuilder.object()
+                        .string_prop("pattern", "Symbol glob pattern (e.g. 'std.sys.Fs.*')", true)
+                        .string_prop("cwd", "Working directory (default: '.')", false)
+                        .no_additional_properties()
+                        .build(),
+                )
+                .with_annotations(mcp.ToolAnnotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) }),
+        )
+        .add_tool(
+            mcp.Tool.new("blood_show", "Show symbol definition or docs via `blood show`")
+                .with_title("Blood Show")
+                .with_input_schema(
+                    mcp.SchemaBuilder.object()
+                        .string_prop("symbol", "Fully qualified symbol name (e.g. 'std.sys.Net.send')", true)
+                        .bool_prop("docs", "Pass --docs to print documentation comments", false)
+                        .string_prop("cwd", "Working directory (default: '.')", false)
+                        .no_additional_properties()
+                        .build(),
+                )
+                .with_annotations(mcp.ToolAnnotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) }),
+        )
+        .add_tool(
+            mcp.Tool.new("blood_guide", "Read built-in Blood language guide via `blood guide [topic]`")
+                .with_title("Blood Guide")
+                .with_input_schema(
+                    mcp.SchemaBuilder.object()
+                        .string_prop("topic", "Optional guide topic (e.g. 'std', 'list')", false)
+                        .no_additional_properties()
+                        .build(),
+                )
+                .with_annotations(mcp.ToolAnnotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) }),
+        )
+        .add_tool(
+            mcp.Tool.new("list_skills", "List available Blood skills and descriptions")
+                .with_title("List Skills")
+                .with_input_schema(mcp.SchemaBuilder.object().no_additional_properties().build())
+                .with_annotations(mcp.ToolAnnotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) }),
+        )
+        .add_tool(
+            mcp.Tool.new("read_skill", "Read a skill's SKILL.md or one of its references/*.md files")
+                .with_title("Read Skill")
+                .with_input_schema(
+                    mcp.SchemaBuilder.object()
+                        .string_prop("name", "Skill folder name (e.g. 'blood-mcp')", true)
+                        .string_prop("reference", "Optional filename under references/", false)
+                        .no_additional_properties()
+                        .build(),
+                )
+                .with_annotations(mcp.ToolAnnotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) }),
+        )
+        .add_tool(
+            mcp.Tool.new("audit_blood", "Run an allowlisted offline Blood skill auditor script")
+                .with_title("Audit Blood")
+                .with_input_schema(
+                    mcp.SchemaBuilder.object()
+                        .enum_prop(
+                            "auditor",
+                            "Offline auditor to run",
+                            [
+                                "check_migration",
+                                "ownership",
+                                "caps",
+                                "concurrency",
+                                "ffi",
+                                "perf_verify",
+                                "sim",
+                                "ui",
+                                "verify_fsm",
+                            ],
+                            true,
+                        )
+                        .string_prop("target", "File or directory to audit", true)
+                        .string_prop("cwd", "Working directory (default: '.')", false)
+                        .bool_prop("strict", "Fail on advisory warnings too (when supported)", false)
+                        .no_additional_properties()
+                        .build(),
+                )
+                .with_annotations(mcp.ToolAnnotations { read_only_hint: .Some(true), idempotent_hint: .Some(true) }),
+        )
+        .add_resource(
+            mcp.Resource.new("blood://skills", "skills"),
+            mcp.ResourceContent.text("blood://skills", "[]", .Some("application/json")),
+        )
+        .add_resource_template(mcp.ResourceTemplate.new("blood://skills/{name}", "skill"))
+        .add_resource_template(mcp.ResourceTemplate.new("blood://skills/{name}/references/{file}", "skill_ref"))
+        .add_prompt(mcp.Prompt {
+            name: "review_blood",
+            description: .Some("Review Blood code using compiler checks, skill guides, and offline auditors"),
+            arguments: [
+                mcp.PromptArgument.new("target", "File or package path to review", true),
+                mcp.PromptArgument.new("focus", "Optional focus area", false),
+            ],
+        })
+        .add_completions(
+            "review_blood:focus",
+            ["ownership", "caps", "concurrency", "ffi", "perf", "sim", "mcp", "migration", "ui", "verify"],
+        )
+}
+
+// =============================================================================
+// Safety validation helpers
+// =============================================================================
+
+priv fn has_nul(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a single safe path component (no slashes, backslashes, `..`, `.`, empty, or NUL).
+pub fn validate_segment(label: str, seg: str) fails { mcp.Error } {
+    if seg.is_empty() {
+        fail mcp.Error.invalid_params("$label must not be empty")
+    }
+    if seg == "." || seg == ".." || seg.contains("..") {
+        fail mcp.Error.invalid_params("$label must not contain '..' or '.'")
+    }
+    if seg.contains("/") || seg.contains("\\") || has_nul(seg) {
+        fail mcp.Error.invalid_params("$label contains invalid path characters")
+    }
+}
+
+/// Validates a CLI positional argument against NUL bytes and leading `-` flag injection.
+pub fn validate_arg(label: str, val: str) fails { mcp.Error } {
+    if val.is_empty() {
+        fail mcp.Error.invalid_params("$label must not be empty")
+    }
+    if has_nul(val) {
+        fail mcp.Error.invalid_params("$label must not contain NUL bytes")
+    }
+    if val.starts_with("-") {
+        fail mcp.Error.invalid_params("$label must not start with '-'")
+    }
+}
+
+priv fn validate_cwd(cwd: str) fails { mcp.Error } {
+    if cwd.is_empty() || has_nul(cwd) {
+        fail mcp.Error.invalid_params("cwd must be non-empty without NUL bytes")
+    }
+}
+
+priv fn resolve_auditor_script(skills_root: str, auditor: str) -> (str, bool) fails { mcp.Error } {
+    if auditor == "check_migration" { return ("$skills_root/migrating-to-blood/scripts/check_migration.py", false) }
+    if auditor == "ownership" { return ("$skills_root/blood-ownership-and-linear/scripts/audit_ownership.py", true) }
+    if auditor == "caps" { return ("$skills_root/blood-services-and-caps/scripts/audit_caps.py", true) }
+    if auditor == "concurrency" { return ("$skills_root/blood-concurrency-and-cancellation/scripts/audit_concurrency.py", true) }
+    if auditor == "ffi" { return ("$skills_root/blood-ffi-and-wasm/scripts/audit_ffi.py", true) }
+    if auditor == "perf_verify" { return ("$skills_root/blood-perf-and-verify/scripts/audit_perf_verify.py", true) }
+    if auditor == "sim" { return ("$skills_root/blood-sim-fault-injection/scripts/audit_sim.py", true) }
+    if auditor == "ui" { return ("$skills_root/blood-ui-gpu-apps/scripts/audit_ui.py", true) }
+    if auditor == "verify_fsm" { return ("$skills_root/blood-verify-fsm-specs/scripts/audit_verify_fsm.py", true) }
+    fail mcp.Error.invalid_params("unknown auditor: $auditor")
+}
+
+// =============================================================================
+// JSON & process helpers
+// =============================================================================
+
+priv fn opt_str_arg(root: std.json.DocNode, key: str) -> Option<str> {
+    match root.get(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn opt_bool_arg(root: std.json.DocNode, key: str) -> bool {
+    match root.get(key) {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+}
+
+priv fn exit_code_i64(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 0i64 - number.to_i64(),
+        .Unknown => -1i64,
+    }
+}
+
+priv fn run_command(
+    program: str,
+    move args: Vec<str>,
+    cwd: str,
+    timeout_ns: u64,
+) -> mcp.CallToolResult needs { std.sys.Process } fails { mcp.Error } {
+    validate_cwd(cwd)?
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args,
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns,
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, path } => fail mcp.Error.internal_error("failed to run '$program': $path"),
+    }
+    let code = exit_code_i64(out.status)
+    let ok = (code == 0i64) && !out.timed_out
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ok", ok)
+    w.field_i64("exitCode", code)
+    w.field_str("stdout", out.stdout)
+    w.field_str("stderr", out.stderr)
+    w.field_bool("timedOut", out.timed_out)
+    w.field_u64("elapsedMs", out.elapsed_ms)
+    w.end_object()
+    let structured = w.finish()
+    let summary = if out.timed_out {
+        "$program timed out after ${out.elapsed_ms}ms"
+    } else if !out.stderr.is_empty() && !out.stdout.is_empty() {
+        "${out.stdout}\n${out.stderr}"
+    } else if !out.stdout.is_empty() {
+        out.stdout.clone()
+    } else if !out.stderr.is_empty() {
+        out.stderr.clone()
+    } else {
+        "exit=$code"
+    }
+    mcp.CallToolResult {
+        content: [mcp.ContentBlock.text(summary)],
+        structured_content_json: .Some(structured),
+        is_error: !ok,
+    }
+}
+
+priv fn parse_frontmatter_field(text: str, key: str) -> Option<str> {
+    let lines = text.lines()
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return .None
+    }
+    let prefix = "$key:"
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = lines[i]
+        if line.trim() == "---" {
+            return .None
+        }
+        if line.starts_with(prefix) {
+            let b = std.bytes.of_str(line)
+            let p = std.bytes.of_str(prefix)
+            let rest = std.text.from_utf8_slice(b[p.len()..b.len()]) catch {
+                std.Malformed { .. } => return .None,
+            }
+            return .Some(rest.trim())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn list_skills_data(skills_root: str) -> Vec<SkillMeta> needs { std.sys.Fs } fails { mcp.Error } {
+    let entries = std.sys.Fs.list(skills_root) catch {
+        std.sys.IoError { .. } => fail mcp.Error.internal_error("failed to list skills directory: $skills_root"),
+    }
+    let out: Vec<SkillMeta> = []
+    for entry in entries {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        let path = "$skills_root/${entry.name}/SKILL.md"
+        let text_opt: Option<str> = try {
+            Option.Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if text_opt is .Some(text) {
+            let name = parse_frontmatter_field(text, "name") ?? entry.name.clone()
+            let desc = parse_frontmatter_field(text, "description") ?? ""
+            out.push(SkillMeta { name, description: desc, path })
+        }
+    }
+    out
+}
+
+priv fn encode_skills_json(skills: [SkillMeta]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("skills")
+    w.begin_array()
+    for sk in skills {
+        w.begin_object()
+        w.field_str("name", sk.name)
+        w.field_str("description", sk.description)
+        w.field_str("path", sk.path)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn read_skill_file(
+    skills_root: str,
+    name: str,
+    reference: Option<str>,
+) -> (str, str) needs { std.sys.Fs } fails { mcp.Error } {
+    validate_segment("name", name)?
+    let path = match reference {
+        .Some(ref_file) => {
+            validate_segment("reference", ref_file)?
+            "$skills_root/$name/references/$ref_file"
+        }
+        .None => "$skills_root/$name/SKILL.md",
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail mcp.Error.resource_not_found(path),
+        std.Malformed { .. } => fail mcp.Error.internal_error("skill file is not valid UTF-8: $path"),
+    }
+    (path, text)
+}
+
+// =============================================================================
+// Tool / resource / prompt dispatch
+// =============================================================================
+
+priv fn handle_call_tool(
+    app: DevApp,
+    params: mcp.CallToolParams,
+) -> mcp.CallToolResult needs { std.sys.Fs, std.sys.Process } fails { mcp.Error } {
+    let _ = app.catalog.validate_tool_call(params)?
+    let doc = std.json.Doc.parse(params.arguments_json) catch {
+        std.json.Bad { .. } => fail mcp.Error.invalid_params("arguments must be valid JSON"),
+    }
+    let root = doc.root()
+    let cwd = opt_str_arg(root, "cwd") ?? "."
+    let name = params.name
+
+    if name == "blood_check" {
+        let args: Vec<str> = ["check"]
+        if opt_str_arg(root, "target") is .Some(t) {
+            validate_arg("target", t)?
+            args.push(t)
+        }
+        return run_command(app.blood_bin, move args, cwd, DEFAULT_TIMEOUT_NS)?
+    }
+
+    if name == "blood_test" {
+        let args: Vec<str> = ["test"]
+        if opt_str_arg(root, "filter") is .Some(f) {
+            validate_arg("filter", f)?
+            args.push("-k")
+            args.push(f)
+        }
+        if opt_str_arg(root, "target") is .Some(t) {
+            validate_arg("target", t)?
+            args.push(t)
+        }
+        return run_command(app.blood_bin, move args, cwd, TEST_TIMEOUT_NS)?
+    }
+
+    if name == "blood_lint" {
+        let args: Vec<str> = ["lint"]
+        if opt_str_arg(root, "target") is .Some(t) {
+            validate_arg("target", t)?
+            args.push(t)
+        }
+        return run_command(app.blood_bin, move args, cwd, DEFAULT_TIMEOUT_NS)?
+    }
+
+    if name == "blood_map" {
+        let pat = opt_str_arg(root, "pattern") ?? fail mcp.Error.invalid_params("missing required field 'pattern'")
+        validate_arg("pattern", pat)?
+        let args: Vec<str> = ["map", "--sig", pat]
+        return run_command(app.blood_bin, move args, cwd, QUICK_TIMEOUT_NS)?
+    }
+
+    if name == "blood_show" {
+        let sym = opt_str_arg(root, "symbol") ?? fail mcp.Error.invalid_params("missing required field 'symbol'")
+        validate_arg("symbol", sym)?
+        let args: Vec<str> = ["show"]
+        if opt_bool_arg(root, "docs") {
+            args.push("--docs")
+        }
+        args.push(sym)
+        return run_command(app.blood_bin, move args, cwd, QUICK_TIMEOUT_NS)?
+    }
+
+    if name == "blood_guide" {
+        let args: Vec<str> = ["guide"]
+        if opt_str_arg(root, "topic") is .Some(topic) {
+            validate_arg("topic", topic)?
+            args.push(topic)
+        }
+        return run_command(app.blood_bin, move args, cwd, GUIDE_TIMEOUT_NS)?
+    }
+
+    if name == "list_skills" {
+        let skills = list_skills_data(app.skills_root)?
+        let json = encode_skills_json(skills)
+        return mcp.CallToolResult.structured([mcp.ContentBlock.text(json.clone())], json)
+    }
+
+    if name == "read_skill" {
+        let sk_name = opt_str_arg(root, "name") ?? fail mcp.Error.invalid_params("missing required field 'name'")
+        let ref_opt = opt_str_arg(root, "reference")
+        let res = read_skill_file(app.skills_root, sk_name, ref_opt)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("path", res.0)
+        w.field_str("content", res.1)
+        w.end_object()
+        return mcp.CallToolResult.structured([mcp.ContentBlock.text(res.1)], w.finish())
+    }
+
+    if name == "audit_blood" {
+        let auditor = opt_str_arg(root, "auditor") ?? fail mcp.Error.invalid_params("missing required field 'auditor'")
+        let target = opt_str_arg(root, "target") ?? fail mcp.Error.invalid_params("missing required field 'target'")
+        validate_arg("target", target)?
+        let spec = resolve_auditor_script(app.skills_root, auditor)?
+        let args: Vec<str> = [spec.0]
+        if opt_bool_arg(root, "strict") && spec.1 {
+            args.push("--strict")
+        }
+        args.push(target)
+        return run_command(app.python_bin, move args, cwd, DEFAULT_TIMEOUT_NS)?
+    }
+
+    fail mcp.Error.invalid_params("unknown tool: $name")
+}
+
+priv fn handle_read_resource(
+    app: DevApp,
+    uri: str,
+) -> mcp.ReadResourceResult needs { std.sys.Fs } fails { mcp.Error } {
+    if uri == "blood://skills" {
+        let skills = list_skills_data(app.skills_root)?
+        return mcp.ReadResourceResult.single(
+            mcp.ResourceContent.text(uri.clone(), encode_skills_json(skills), .Some("application/json")),
+        )
+    }
+    let ref_tpl = mcp.UriTemplate.parse("blood://skills/{name}/references/{file}")?
+    if ref_tpl.match_uri(uri) is .Some(pairs) {
+        if pairs.len() == 2 {
+            let res = read_skill_file(app.skills_root, pairs[0].1.clone(), .Some(pairs[1].1.clone()))?
+            return mcp.ReadResourceResult.single(
+                mcp.ResourceContent.text(uri.clone(), res.1, .Some("text/markdown")),
+            )
+        }
+    }
+    let skill_tpl = mcp.UriTemplate.parse("blood://skills/{name}")?
+    if skill_tpl.match_uri(uri) is .Some(pairs) {
+        if pairs.len() == 1 {
+            let res = read_skill_file(app.skills_root, pairs[0].1, .None)?
+            return mcp.ReadResourceResult.single(
+                mcp.ResourceContent.text(uri.clone(), res.1, .Some("text/markdown")),
+            )
+        }
+    }
+    fail mcp.Error.resource_not_found(uri)
+}
+
+priv fn handle_request(
+    mut app: DevApp,
+    req: jsonrpc.Request,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { mcp.Error } {
+    let method = req.method
+
+    if method == mcp.METHOD_SERVER_DISCOVER {
+        let res = mcp.ServerDiscoverResult {
+            supported_versions: app.state.config.supported_versions.clone(),
+            server_info: app.state.config.info.clone(),
+            capabilities: app.state.config.capabilities.clone(),
+            instructions: app.state.config.instructions.clone(),
+        }
+        return mcp.encode_server_discover_result(res)
+    }
+
+    if method == mcp.METHOD_INITIALIZE {
+        let pj = req.params ?? fail mcp.Error.invalid_params("initialize requires params object")
+        let params = mcp.decode_initialize_params(pj)?
+        let negotiated = mcp.negotiate_initialize_version_from(
+            params.protocol_version,
+            app.state.config.supported_versions,
+        )
+        app.state.phase = .Initializing
+        app.state.negotiated_version = .Some(negotiated.clone())
+        app.state.client_capabilities = params.capabilities
+        app.state.client_info = .Some(params.client_info)
+        let res = mcp.InitializeResult {
+            protocol_version: negotiated,
+            capabilities: app.state.config.capabilities.clone(),
+            server_info: app.state.config.info.clone(),
+            instructions: app.state.config.instructions.clone(),
+        }
+        return mcp.encode_initialize_result(res)
+    }
+
+    if method == mcp.METHOD_PING {
+        return mcp.encode_empty_object()
+    }
+
+    // Validate `_meta.protocolVersion` if supplied (stateless `2026-07-28`)
+    let meta = mcp.decode_request_meta(req.params)
+    if meta.protocol_version is .Some(pv) {
+        if !mcp.is_version_in(pv, app.state.config.supported_versions) {
+            fail mcp.Error.unsupported_protocol_version(pv, app.state.config.supported_versions)
+        }
+    }
+
+    if method == mcp.METHOD_LOGGING_SET_LEVEL {
+        let pj = req.params ?? fail mcp.Error.invalid_params("logging/setLevel requires params")
+        app.state.log_level = mcp.decode_set_level_param(pj)?
+        return mcp.encode_empty_object()
+    }
+
+    if method == mcp.METHOD_TOOLS_LIST {
+        let cursor = mcp.decode_cursor_param(req.params)
+        let page = app.catalog.list_tools(cursor, app.state.config.page_size)?
+        return mcp.encode_tools_list_result(page.items, page.next_cursor)
+    }
+
+    if method == mcp.METHOD_TOOLS_CALL {
+        let pj = req.params ?? fail mcp.Error.invalid_params("tools/call requires params")
+        let params = mcp.decode_call_tool_params(pj)?
+        let res = handle_call_tool(app, params)?
+        return mcp.encode_call_tool_result(res)
+    }
+
+    if method == mcp.METHOD_RESOURCES_LIST {
+        let cursor = mcp.decode_cursor_param(req.params)
+        let page = app.catalog.list_resources(cursor, app.state.config.page_size)?
+        return mcp.encode_resources_list_result(page.items, page.next_cursor)
+    }
+
+    if method == mcp.METHOD_RESOURCES_TEMPLATES_LIST {
+        let cursor = mcp.decode_cursor_param(req.params)
+        let page = app.catalog.list_templates(cursor, app.state.config.page_size)?
+        return mcp.encode_resource_templates_list_result(page.items, page.next_cursor)
+    }
+
+    if method == mcp.METHOD_RESOURCES_READ {
+        let pj = req.params ?? fail mcp.Error.invalid_params("resources/read requires params")
+        let uri = mcp.decode_uri_param(pj, "resources/read params")?
+        let res = handle_read_resource(app, uri)?
+        return mcp.encode_read_resource_result(res)
+    }
+
+    if method == mcp.METHOD_PROMPTS_LIST {
+        let cursor = mcp.decode_cursor_param(req.params)
+        let page = app.catalog.list_prompts(cursor, app.state.config.page_size)?
+        return mcp.encode_prompts_list_result(page.items, page.next_cursor)
+    }
+
+    if method == mcp.METHOD_PROMPTS_GET {
+        let pj = req.params ?? fail mcp.Error.invalid_params("prompts/get requires params")
+        let params = mcp.decode_get_prompt_params(pj)?
+        if params.name == "review_blood" {
+            let target = for p in params.arguments {
+                if p.0 == "target" { break p.1.clone() }
+            } else { "." }
+            let focus = for p in params.arguments {
+                if p.0 == "focus" { break p.1.clone() }
+            } else { "all" }
+            let msg = "Review Blood code at '$target' (focus: $focus). Run blood_check, blood_lint, and audit_blood, and consult the relevant skill via read_skill."
+            return mcp.encode_get_prompt_result(mcp.GetPromptResult {
+                description: .Some("Blood code review checklist"),
+                messages: [mcp.PromptMessage.user_text(msg)],
+            })
+        }
+        fail mcp.Error.invalid_params("unknown prompt: ${params.name}")
+    }
+
+    if method == mcp.METHOD_COMPLETION_COMPLETE {
+        let pj = req.params ?? fail mcp.Error.invalid_params("completion/complete requires params")
+        let params = mcp.decode_complete_params(pj)?
+        let key = match params.target {
+            .Prompt { name, .. } => "$name:${params.argument.name}",
+            .Resource { uri } => "$uri:${params.argument.name}",
+        }
+        return mcp.encode_completion_result(app.catalog.complete(key, params.argument.value))
+    }
+
+    fail mcp.Error.method_not_found(method)
+}
+
+priv fn encode_rpc_ok(id: jsonrpc.Id, result_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let _ = try {
+        jsonrpc.encode_result_raw_into(id, result_json, mut out)?
+    } catch {
+        jsonrpc.Error { .. } => {
+            jsonrpc.encode_error_into(
+                jsonrpc.Id.null(),
+                jsonrpc.RpcError.internal_error("failed to encode JSON-RPC result"),
+                mut out,
+            )
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"UTF-8 error\"}}" }
+}
+
+priv fn encode_rpc_err(id: jsonrpc.Id, err: jsonrpc.RpcError) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, err, mut out)
+    out.to_str() catch { std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"UTF-8 error\"}}" }
+}
+
+/// Dispatches one JSON-RPC 2.0 wire line and returns outbound lines (notifications then response).
+pub fn dispatch_line(
+    mut app: DevApp,
+    line: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let incoming = try {
+        jsonrpc.parse_incoming_bytes_with(std.bytes.of_str(line), jsonrpc.Options.default())?
+    } catch {
+        jsonrpc.Error { code, message, .. } => {
+            return [encode_rpc_err(jsonrpc.Id.null(), jsonrpc.RpcError.new(code, message))]
+        }
+    }
+    let replies: Vec<str> = []
+    match incoming {
+        .Single { item } => {
+            match item {
+                .Invalid { id, error } => replies.push(encode_rpc_err(id, error)),
+                .Notification { notification } => {
+                    if notification.method == mcp.METHOD_NOTIFICATIONS_INITIALIZED {
+                        app.state.phase = .Initialized
+                    }
+                }
+                .Request { request } => {
+                    let id = request.id.clone()
+                    let resp = try {
+                        encode_rpc_ok(id.clone(), handle_request(mut app, request)?)
+                    } catch {
+                        e => encode_rpc_err(id, e.to_rpc_error()),
+                    }
+                    for note in app.state.drain_outbox() {
+                        replies.push(note.clone())
+                    }
+                    replies.push(resp)
+                }
+            }
+        }
+        .Batch { items } => {
+            let responses: Vec<str> = []
+            for item in items {
+                match item {
+                    .Invalid { id, error } => responses.push(encode_rpc_err(id, error)),
+                    .Notification { notification } => {
+                        if notification.method == mcp.METHOD_NOTIFICATIONS_INITIALIZED {
+                            app.state.phase = .Initialized
+                        }
+                    }
+                    .Request { request } => {
+                        let id = request.id.clone()
+                        let resp = try {
+                            encode_rpc_ok(id.clone(), handle_request(mut app, request)?)
+                        } catch {
+                            e => encode_rpc_err(id, e.to_rpc_error()),
+                        }
+                        responses.push(resp)
+                    }
+                }
+            }
+            for note in app.state.drain_outbox() {
+                replies.push(note.clone())
+            }
+            if !responses.is_empty() {
+                let buf = std.bytes.Bytes.new()
+                buf.push_byte(91u8) // '['
+                let i: u64 = 0u64
+                while i < responses.len() {
+                    if i > 0u64 {
+                        buf.push_byte(44u8) // ','
+                    }
+                    buf.push_str(responses[i])
+                    i += 1u64
+                }
+                buf.push_byte(93u8) // ']'
+                let s = buf.to_str() catch {
+                    std.Malformed { .. } => "[]",
+                }
+                replies.push(s)
+            }
+        }
+    }
+    replies
+}
+
+/// Runs the stdio JSON-RPC loop until EOF or broken pipe.
+pub fn serve_stdio(
+    mut app: DevApp,
+) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let framer = mcp.StdioFramer.new()
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0u64 {
+            break
+        }
+        try {
+            framer.push(chunk.view_of())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("blood-dev-mcp: framing error: ${e.message}")
+                let wire = mcp.encode_stdio_line(encode_rpc_err(jsonrpc.Id.null(), e.to_rpc_error()))
+                if !std.sys.Stdio.write_out_or_broken_pipe(wire.view_of())? {
+                    return ()
+                }
+                continue
+            }
+        }
+        loop {
+            let next_opt: Option<str> = try {
+                framer.next_frame()?
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("blood-dev-mcp: bad frame: ${e.message}")
+                    let wire = mcp.encode_stdio_line(encode_rpc_err(jsonrpc.Id.null(), e.to_rpc_error()))
+                    if !std.sys.Stdio.write_out_or_broken_pipe(wire.view_of())? {
+                        return ()
+                    }
+                    continue
+                }
+            }
+            let line = match next_opt {
+                .Some(l) => l,
+                .None => break,
+            }
+            for reply in dispatch_line(mut app, line) {
+                let wire = mcp.encode_stdio_line(reply)
+                if !std.sys.Stdio.write_out_or_broken_pipe(wire.view_of())? {
+                    return ()
+                }
+            }
+        }
+    }
+    let tail_opt: Option<str> = try {
+        framer.finish()?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-dev-mcp: trailing frame error: ${e.message}")
+            Option.None
+        }
+    }
+    if tail_opt is .Some(tail) {
+        for reply in dispatch_line(mut app, tail) {
+            let wire = mcp.encode_stdio_line(reply)
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(wire.view_of())?
+        }
+    }
+}
+
+priv fn resolve_blood_bin() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOOD_BIN") is .Some(b) {
+        if !b.is_empty() {
+            return b
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let candidate = "$home/.blood/bin/blood"
+        let exists = try {
+            std.sys.Fs.exists(candidate)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            return candidate
+        }
+    }
+    "blood"
+}
+
+priv fn resolve_skills_root() -> str needs { std.sys.Env, std.sys.Fs } {
+    let raw = match std.sys.Env.var("BLOOD_DEV_SKILLS_DIR") {
+        .Some(dir) => if !dir.is_empty() { dir } else { "skills" },
+        .None => "skills",
+    }
+    // Resolve to an absolute path so `audit_blood` finds scripts even when `cwd` is another repo.
+    try {
+        std.sys.Fs.resolve(raw)?
+    } catch {
+        std.sys.IoError { .. } => raw,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let blood_bin = resolve_blood_bin()
+        let skills_root = resolve_skills_root()
+        let app = DevApp.new(blood_bin, skills_root)
+        try {
+            serve_stdio(mut app)?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => 1u8,
+        }
+    }
+}
