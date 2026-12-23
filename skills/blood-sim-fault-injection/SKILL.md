@@ -49,6 +49,7 @@ provide { SimTapeStore, SimClockStore, SimNetStore, SimDisk, SimEnvStore, SimHos
 
 ```blood
 let h = std.gen.open(std.gen.State { tape: std.tape.fresh(2026), events: [] })
+defer { let _ = std.gen.close(move h) }  // consume linear handle on failure paths too
 provide { SimTapeStore, SimClockStore, SimNetStore, SimRandom, std.Gen.Memory(h) } {
     Env.seed(2026)
     let lease = Env.open_gen()
@@ -59,7 +60,6 @@ provide { SimTapeStore, SimClockStore, SimNetStore, SimRandom, std.Gen.Memory(h)
     }
     let _ = out
 }
-let final_st = std.gen.close(move h)
 ```
 
 - **`Env.close_gen(move lease)` scope trap:** calling `Env.close_gen` inside `provide { std.Gen.FromTape }` routes `std.Gen.put_tape` to `TapeCtrl.put_tape` with no tape checked out and **traps**. Always pair `Env.open_gen()` with `defer { Env.close_gen(move lease) }` in the outer `std.Gen` scope so `fails` exits still restore the displaced tape and forward drained `sometimes` events.

@@ -145,14 +145,97 @@ def mask_non_code(source: str) -> str:
     return "".join(out)
 
 
+LINEAR_TYPE_HINT = re.compile(
+    r"\b(?:linear\s+(?:struct|enum)|std\.os\.Fd|std\.sync\.Shared|Shared<|Mutex<|Channel<|bsqlite\.Statement|bsqlite\.Database|std\.gen\.Handle|std\.crypto\.Secret)\b"
+)
+DOCNODE_BINDING = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:std\.json\.)?DocNode\b")
+ROOT_BINDING = re.compile(r"\blet\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*[A-Za-z_][A-Za-z0-9_.]*\.root\s*\(")
+NON_LINEAR_OPT_BINDING = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:std\.)?Option<\s*(?:str|view\s+str|bool|u8|u16|u32|u64|i8|i16|i32|i64|f32|f64)\s*>"
+)
+DOCNODE_MATCH_PROPAGATE = re.compile(r"\blet\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*match\s+[A-Za-z_][A-Za-z0-9_.]*\.get\s*\(")
+DOC_PARSE_BINDING = re.compile(r"\blet\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*.*?(?:std\.json\.)?Doc\.parse\s*\(")
+ROOT_DOT_GET = re.compile(r"\.root\s*\(\s*\)\.(?:get|at)\s*\(")
+VEC_OR_JSON_VALUE_CALL = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\.(?:get|at|find|filter|slice)\s*\(")
+IF_IS_SOME = re.compile(r"\bif\s+([A-Za-z_][A-Za-z0-9_]*)\s+is\s+\.Some\(")
+NON_CLONING_RECV = re.compile(r"\b(?:tasks|sessions|events|store|headers|req|resp|buf)\.(?:get|at)\s*\(")
+
+
+def collect_docnode_vars(masked: str) -> set[str]:
+    doc_vars: set[str] = set()
+    doc_vars.update(DOCNODE_BINDING.findall(masked))
+    doc_vars.update(ROOT_BINDING.findall(masked))
+    doc_vars.update(DOC_PARSE_BINDING.findall(masked))
+    # Propagate through `if x.get(...) is .Some(child)` and `let child = match x.get(...)`
+    # when the file parses `std.json.Doc` / uses `DocNode` and does not use `std.json.Value`.
+    if "DocNode" in masked or "Doc.parse" in masked:
+        if "std.json.Value" not in masked:
+            changed = True
+            while changed:
+                changed = False
+                for m in re.finditer(
+                    r"\b([A-Za-z_][A-Za-z0-9_]*)(?:\.root\(\))?\.(?:get|at)\s*\([^()\n]*\)\s+is\s+\.Some\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)",
+                    masked,
+                ):
+                    recv, child = m.group(1), m.group(2)
+                    if (recv in doc_vars or "root()" in m.group(0)) and child not in doc_vars:
+                        doc_vars.add(child)
+                        changed = True
+                for m in re.finditer(
+                    r"\b([A-Za-z_][A-Za-z0-9_]*)\s+is\s+\.Some\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)",
+                    masked,
+                ):
+                    if m.group(1) in doc_vars and m.group(2) not in doc_vars:
+                        doc_vars.add(m.group(2))
+                        changed = True
+                for m in DOCNODE_MATCH_PROPAGATE.finditer(masked):
+                    if m.group(1) not in doc_vars:
+                        doc_vars.add(m.group(1))
+                        changed = True
+    return doc_vars
+
+
 def check_text(source: str) -> list[tuple[int, str, str, str]]:
     masked = mask_non_code(source)
+    has_linear_types = bool(LINEAR_TYPE_HINT.search(masked))
+    docnode_vars = collect_docnode_vars(masked)
+    non_linear_opts = set(NON_LINEAR_OPT_BINDING.findall(masked))
+    uses_doc_not_value = ("DocNode" in masked or "Doc.parse" in masked) and "std.json.Value" not in masked
     findings = []
     for line_no, line in enumerate(masked.splitlines(), 1):
         for rule_id, pattern, message in BLOCKER_RULES:
             if pattern.search(line):
                 findings.append((line_no, "error", rule_id, message))
         for rule_id, pattern, message in ADVISORY_RULES:
+            if rule_id == "vec_or_json_get":
+                if not pattern.search(line):
+                    continue
+                if ROOT_DOT_GET.search(line):
+                    continue
+                if NON_CLONING_RECV.search(line):
+                    continue
+                m = VEC_OR_JSON_VALUE_CALL.search(line)
+                if m and (m.group(1) in docnode_vars):
+                    continue
+                if uses_doc_not_value and ".get(" in line:
+                    # DocNode.get/at are zero-copy handle lookups, not Value.get clones.
+                    continue
+                if re.search(r"\bfn\s+[A-Za-z_][A-Za-z0-9_.]*\s*\(", line):
+                    continue
+                if ".find(" in line and not re.search(r"\.find\s*\([^)]*=>", line):
+                    # str.find(needle) searches substrings without cloning; Vec.find takes a closure.
+                    if not re.search(r"\.find\s*\(\s*\{", line):
+                        continue
+                findings.append((line_no, "warn", rule_id, message))
+                continue
+            if rule_id == "option_linear_borrow":
+                m = IF_IS_SOME.search(line)
+                if not m:
+                    continue
+                if not has_linear_types or m.group(1) in non_linear_opts:
+                    continue
+                findings.append((line_no, "warn", rule_id, message))
+                continue
             if pattern.search(line):
                 findings.append((line_no, "warn", rule_id, message))
     return findings

@@ -79,6 +79,29 @@ class OwnershipAuditorTests(unittest.TestCase):
                 self.assertEqual(audit_ownership.main([td]), 2)
                 self.assertEqual(audit_ownership.main([str(Path(td) / "missing")]), 2)
 
+    def test_skips_docnode_and_non_linear_option_noise_but_keeps_real_warnings(self):
+        noisy = (
+            "fn parse(raw: str, name: Option<str>) {\n"
+            "    let doc = std.json.Doc.parse(raw)?\n"
+            "    let root = doc.root()\n"
+            "    if root.get(\"x\") is .Some(v) {\n"
+            "        let _ = v.get(\"y\")\n"
+            "    }\n"
+            "    if name is .Some(_n) {}\n"
+            "}\n"
+        )
+        self.assertEqual(audit_ownership.check_text(noisy), [])
+
+        real = (
+            "fn f(val: std.json.Value, fd: Option<std.os.Fd>) {\n"
+            "    let _ = val.get(\"k\")\n"
+            "    if fd is .Some(_h) {}\n"
+            "}\n"
+        )
+        rules = {rule for _, _, rule, _ in audit_ownership.check_text(real)}
+        self.assertIn("vec_or_json_get", rules)
+        self.assertIn("option_linear_borrow", rules)
+
 
 if __name__ == "__main__":
     unittest.main()

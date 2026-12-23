@@ -39,7 +39,7 @@ ADVISORY_RULES = [
     (
         "net_send_partial_write",
         re.compile(r"\bstd\.sys\.Net\.send\s*\("),
-        "`Net.send` can partially write before `WouldBlock` without count; use `send_from`.",
+        "On non-blocking sockets, `Net.send` can partially write before `WouldBlock` without count; use `send_from` (blocking sockets write all bytes).",
     ),
 ]
 
