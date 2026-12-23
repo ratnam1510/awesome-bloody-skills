@@ -1,0 +1,11 @@
+Package {
+    name: "blood_dev_mcp"
+    version: "0.1.0"
+    entry: "blood_dev_mcp.main"
+    caps: [.Stdio, .Fs, .Process, .Env]
+    test_caps: [.Stdio, .Fs, .Process]
+    deps: [
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", source: .Path { path: "../../pkg/mcp" }, caps: [] }
+    ]
+}

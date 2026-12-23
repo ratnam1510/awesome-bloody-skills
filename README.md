@@ -13,7 +13,8 @@ Supports both protocol eras out of the box:
 | [`pkg/mcp`](pkg/mcp) | `[]` | Pure sans-I/O protocol constants, error types, full schema types, RFC 6570 URI templates, strict JSON codecs, JSON Schema validator + builder, pagination cursors, state/task/subscription stores, `Catalog`, `Server<H>`, `StdioFramer`, SSE `EventStore`, and `StreamableHttp<H>`. |
 | [`pkg/mcp_stdio`](pkg/mcp_stdio) | `[.Stdio]` | Live newline-delimited stdio server runner (`serve` / `serve_with_max_frame`). Diagnostics write strictly to stderr; handles broken pipes cleanly. |
 | [`pkg/mcp_http`](pkg/mcp_http) | `[.Net]` | Minimal-capability HTTP/1.1 + SSE server adapter on `std.sys.Net` (no external HTTP/TLS deps). Run behind a TLS-terminating reverse proxy for HTTPS. |
-| [`examples/echo_server`](examples/echo_server) | `[.Stdio]` | Reference MCP server binary demonstrating tools (`outputSchema` + `structuredContent`), static & template resources, prompts, completions, logging, and tasks. |
+| [`examples/echo_server`](examples/echo_server) | `[.Stdio]` | Reference MCP server binary demonstrating tools (`outputSchema` + `structuredContent`), static & template resources, prompts, completions, logging, progress, MRTR `input_required`, and tasks. |
+| [`examples/blood_dev_mcp`](examples/blood_dev_mcp) | `[.Stdio, .Fs, .Process, .Env]` | Native developer MCP server exposing `blood check`/`test`/`lint`/`map`/`show`/`guide`, all 10 `skills/`, and allowlisted offline auditors over stdio. |
 
 ## Install
 
@@ -53,6 +54,30 @@ let server = mcp.Server.new(config, my_handler)
 mcp_stdio.serve(mut server)?
 ```
 
+## `blood-dev-mcp` (Blood CLI + Skills MCP Server)
+
+Build a single native stdio MCP server binary (`~847 KB`, zero `unsafe`, zero FFI) that exposes the Blood CLI (`blood_check`, `blood_test`, `blood_lint`, `blood_map`, `blood_show`, `blood_guide`), all 10 repository skills (`list_skills`, `read_skill`, `blood://skills`, `blood://skills/{name}`, `blood://skills/{name}/references/{file}`), and allowlisted offline auditors (`audit_blood`) plus the `review_blood` prompt:
+
+```sh
+blood build blood_dev_mcp.main --release -o ~/.local/bin/blood-dev-mcp
+```
+
+Add it to any MCP client (Claude Code, Cursor, Codex, kiln, etc.):
+
+```json
+{
+  "mcpServers": {
+    "blood-dev": {
+      "command": "blood-dev-mcp",
+      "env": {
+        "BLOOD_BIN": "/path/to/blood",
+        "BLOOD_DEV_SKILLS_DIR": "/path/to/awesome-bloody-skills/skills"
+      }
+    }
+  }
+}
+```
+
 ## Verification
 
 ```sh
@@ -60,5 +85,6 @@ blood load .
 blood test
 blood check
 blood lint
-blood build echo_server.main -o /tmp/echo-mcp
+blood build echo_server.main --release -o /tmp/echo-mcp
+blood build blood_dev_mcp.main --release -o /tmp/blood-dev-mcp
 ```

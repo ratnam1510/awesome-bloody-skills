@@ -1,0 +1,172 @@
+namespace blood_dev_mcp;
+
+priv layer FakeProc: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args.len() >= 2 && cmd.args[0] == "check" && cmd.args[1] == "fail_pkg" {
+            return std.sys.Output {
+                status: .Code { code: 1u8 },
+                stdout: "",
+                stderr: "error: type mismatch",
+                elapsed_ms: 12u64,
+            }
+        }
+        if cmd.args.len() >= 1 && cmd.args[0] == "timeout_cmd" {
+            return std.sys.Output {
+                status: .Signal { number: 9u8 },
+                stdout: "",
+                stderr: "",
+                timed_out: true,
+                elapsed_ms: 100u64,
+            }
+        }
+        let joined = std.bytes.Bytes.new()
+        joined.push_str(cmd.program)
+        for a in cmd.args {
+            joined.push_str(" ")
+            joined.push_str(a)
+        }
+        let out_str = joined.to_str() catch { std.Malformed { .. } => fail std.sys.io(.Invalid, "invalid UTF-8") }
+        std.sys.Output {
+            status: .Code { code: 0u8 },
+            stdout: out_str,
+            stderr: "",
+            elapsed_ms: 4u64,
+        }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1u32 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+test "validate_segment and validate_arg reject traversal, NUL, and flag injection" {
+    validate_segment("name", "blood-mcp")?
+    validate_arg("target", "pkg/mcp")?
+
+    let bad_seg1 = try { validate_segment("name", "../etc")?; false } catch { mcp.Error { .. } => true }
+    assert bad_seg1
+    let bad_seg2 = try { validate_segment("name", "a/b")?; false } catch { mcp.Error { .. } => true }
+    assert bad_seg2
+    let bad_seg3 = try { validate_segment("name", "a\\b")?; false } catch { mcp.Error { .. } => true }
+    assert bad_seg3
+    let bad_seg4 = try { validate_segment("name", ".")?; false } catch { mcp.Error { .. } => true }
+    assert bad_seg4
+    let bad_arg1 = try { validate_arg("symbol", "--exec")?; false } catch { mcp.Error { .. } => true }
+    assert bad_arg1
+    let bad_arg2 = try { validate_arg("target", "")?; false } catch { mcp.Error { .. } => true }
+    assert bad_arg2
+}
+
+test "discover, tools/list, resources, prompts, completions, and version check" {
+    provide { std.sys.Fs.Empty, FakeProc } {
+        let app = DevApp.new("blood", "skills")
+
+        let disc = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}")
+        assert disc.len() == 1
+        let ddoc = std.json.Doc.parse(disc[0])?
+        assert ddoc.root().get("result") is .Some(r)
+            && r.get("serverInfo") is .Some(si)
+            && si.get("name") is .Some(n)
+            && n.as_str() == .Some("blood-dev-mcp")
+
+        let bad_ver = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1999-01-01\"}}}")
+        let bdoc = std.json.Doc.parse(bad_ver[0])?
+        assert bdoc.root().get("error") is .Some(e) && e.get("code") is .Some(c) && c.as_i64() == .Some(-32003i64)
+
+        let tools = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}")
+        let tdoc = std.json.Doc.parse(tools[0])?
+        assert tdoc.root().get("result") is .Some(r) && r.get("tools") is .Some(ts) && ts.len() == 9
+
+        let tpls = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/templates/list\"}")
+        let tpld = std.json.Doc.parse(tpls[0])?
+        assert tpld.root().get("result") is .Some(r) && r.get("resourceTemplates") is .Some(ts) && ts.len() == 2
+
+        let prompt = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/get\",\"params\":{\"name\":\"review_blood\",\"arguments\":{\"target\":\"pkg/mcp\",\"focus\":\"ownership\"}}}")
+        assert prompt[0].contains("ownership")
+
+        let comp = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"completion/complete\",\"params\":{\"ref\":{\"type\":\"ref/prompt\",\"name\":\"review_blood\"},\"argument\":{\"name\":\"focus\",\"value\":\"c\"}}}")
+        let cdoc = std.json.Doc.parse(comp[0])?
+        assert cdoc.root().get("result") is .Some(r) && r.get("completion") is .Some(cm) && cm.get("total") is .Some(tot) && tot.as_u64() == .Some(2u64)
+    }
+}
+
+test "blood CLI tools build exact arguments, surface nonzero exit codes, and block injection" {
+    provide { std.sys.Fs.Empty, FakeProc } {
+        let app = DevApp.new("blood", "skills")
+
+        let ok = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"blood_check\",\"arguments\":{\"target\":\"pkg/mcp\"}}}")
+        let od = std.json.Doc.parse(ok[0])?
+        assert od.root().get("result") is .Some(r)
+            && r.get("structuredContent") is .Some(sc)
+            && sc.get("ok") is .Some(okv) && okv.as_bool() == .Some(true)
+            && sc.get("stdout") is .Some(so) && so.as_str() == .Some("blood check pkg/mcp")
+
+        let fail_res = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"blood_check\",\"arguments\":{\"target\":\"fail_pkg\"}}}")
+        let fd = std.json.Doc.parse(fail_res[0])?
+        assert fd.root().get("result") is .Some(r)
+            && r.get("isError") is .Some(ie) && ie.as_bool() == .Some(true)
+            && r.get("structuredContent") is .Some(sc)
+            && sc.get("exitCode") is .Some(ec) && ec.as_i64() == .Some(1i64)
+            && sc.get("stderr") is .Some(se) && se.as_str() == .Some("error: type mismatch")
+
+        let test_res = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"blood_test\",\"arguments\":{\"filter\":\"schema\",\"target\":\"pkg/mcp\"}}}")
+        assert test_res[0].contains("blood test -k schema pkg/mcp")
+
+        let map_res = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"blood_map\",\"arguments\":{\"pattern\":\"std.sys.*\"}}}")
+        assert map_res[0].contains("blood map --sig std.sys.*")
+
+        let show_res = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"blood_show\",\"arguments\":{\"symbol\":\"std.sys.Net.send\",\"docs\":true}}}")
+        assert show_res[0].contains("blood show --docs std.sys.Net.send")
+
+        let aud_res = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"audit_blood\",\"arguments\":{\"auditor\":\"ownership\",\"target\":\"pkg\",\"strict\":true}}}")
+        assert aud_res[0].contains("skills/blood-ownership-and-linear/scripts/audit_ownership.py --strict pkg")
+
+        // Unknown auditor rejected by JSON Schema enum
+        let bad_aud = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"audit_blood\",\"arguments\":{\"auditor\":\"evil\",\"target\":\"pkg\"}}}")
+        assert bad_aud[0].contains("\"error\"")
+
+        // Flag injection rejected
+        let inject = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"blood_show\",\"arguments\":{\"symbol\":\"--help\"}}}")
+        assert inject[0].contains("\"error\"")
+
+        // Path traversal rejected on read_skill
+        let trav = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"read_skill\",\"arguments\":{\"name\":\"../etc\"}}}")
+        assert trav[0].contains("\"error\"")
+
+        // blood_guide supports optional topic
+        let guide_res = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"blood_guide\",\"arguments\":{\"topic\":\"std\"}}}")
+        assert guide_res[0].contains("blood guide std")
+
+        // audit_blood resolves auditor path from skills_root even when cwd differs
+        let abs_app = DevApp.new("blood", "/abs/skills")
+        let cross_aud = dispatch_line(mut abs_app, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"audit_blood\",\"arguments\":{\"auditor\":\"check_migration\",\"target\":\".\",\"cwd\":\"/other/repo\"}}}")
+        assert cross_aud[0].contains("/abs/skills/migrating-to-blood/scripts/check_migration.py .")
+
+        // Legacy stateful initialize -> initialized -> ping handshake
+        let init = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"cli\",\"version\":\"1.0\"}}}")
+        assert init[0].contains("\"protocolVersion\":\"2025-11-25\"")
+        let note = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert note.is_empty()
+        assert app.state.phase is .Initialized
+        let ping = dispatch_line(mut app, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"ping\"}")
+        assert ping[0].contains("\"result\":{}")
+    }
+}
+
+test "list_skills, read_skill, and blood://skills resources work over real workspace skills" {
+    provide { std.sys.SystemFs, FakeProc, std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_skills\",\"arguments\":{}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read_skill\",\"arguments\":{\"name\":\"blood-mcp\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"blood://skills/migrating-to-blood/references/rust-to-blood.md\"}}\n",
+        )
+        let app = DevApp.new("blood", "skills")
+        serve_stdio(mut app)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let lines = out.lines()
+        assert lines.len() == 3
+        assert lines[0].contains("blood-mcp") && lines[0].contains("migrating-to-blood")
+        assert lines[1].contains("Building MCP Servers in Blood")
+        assert lines[2].contains("Rust to Blood Migration Reference")
+    }
+}
