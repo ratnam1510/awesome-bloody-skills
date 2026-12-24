@@ -147,7 +147,7 @@ priv fn run(args: CliArgs) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std
     let read_ms = (t_read - t0).to_f64() / 1_000_000.0
     let parse_ms = (t_parse - t_read).to_f64() / 1_000_000.0
     std.sys.Stdio.eprintln(
-        "Loaded ${raw.len() / 1_000_000u64} MB | read=${read_ms}ms | parse=${parse_ms}ms | L=${model.config.n_layers} H=${model.config.hidden_dim} V=${model.config.vocab_size} neox=${model.config.neox_rope} | mode=$mode",
+        "Loaded ${raw.len() / 1_000_000u64} MB | arch=${model.config.arch} | read=${read_ms}ms | parse=${parse_ms}ms | L=${model.config.n_layers} H=${model.config.hidden_dim} V=${model.config.vocab_size} neox=${model.config.neox_rope} | mode=$mode",
     )
 
     let prompt_ids = tok.encode(args.prompt)

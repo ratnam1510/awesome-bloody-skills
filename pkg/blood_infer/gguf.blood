@@ -2,7 +2,7 @@
 ///
 /// Parses GGUF header, all metadata value types (scalars, strings, arrays including vocab/scores),
 /// alignment padding (`general.alignment`, default `32`), and tensor directory entries for
-/// `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0`.
+/// `F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q4_K`, and `Q6_K`.
 namespace blood_infer;
 
 pub const GGUF_MAGIC: u32 = 0x4655_4747u32 // "GGUF" little-endian
@@ -212,7 +212,10 @@ priv fn ggml_type_to_dtype(ggml_ty: u32) -> DType fails { Error } {
     if ggml_ty == 0u32 { return .F32 }
     if ggml_ty == 1u32 { return .F16 }
     if ggml_ty == 2u32 { return .Q4_0 }
+    if ggml_ty == 6u32 { return .Q5_0 }
     if ggml_ty == 8u32 { return .Q8_0 }
+    if ggml_ty == 12u32 { return .Q4_K }
+    if ggml_ty == 14u32 { return .Q6_K }
     if ggml_ty == 30u32 { return .BF16 }
     fail Error.unsupported_dtype("unsupported GGML tensor type id: $ggml_ty")
 }

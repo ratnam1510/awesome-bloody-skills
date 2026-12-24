@@ -15,8 +15,8 @@ Supports both protocol eras out of the box:
 | [`pkg/mcp_http`](pkg/mcp_http) | `[.Net]` | Minimal-capability HTTP/1.1 + SSE server adapter on `std.sys.Net` (no external HTTP/TLS deps). Run behind a TLS-terminating reverse proxy for HTTPS. |
 | [`examples/echo_server`](examples/echo_server) | `[.Stdio]` | Reference MCP server binary demonstrating tools (`outputSchema` + `structuredContent`), static & template resources, prompts, completions, logging, progress, MRTR `input_required`, and tasks. |
 | [`examples/blood_dev_mcp`](examples/blood_dev_mcp) | `[.Stdio, .Fs, .Process, .Env]` | Native developer MCP server exposing `blood check`/`test`/`lint`/`map`/`show`/`guide`, all 10 `skills/`, and allowlisted offline auditors over stdio. |
-| [`pkg/blood_infer`](pkg/blood_infer) | `[]` | Pure sans-I/O LLM inference engine supporting SafeTensors (`F32`, `F16`, `BF16`) and GGUF v2/v3 (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`), `std.simd.f32x8`/`f16x8` kernels, Llama/Qwen2/Mistral GQA + KV cache, multi-core `std.tasks` row parallelism, SentencePiece + GPT-2 byte-level BPE tokenizer, and deterministic sampler. |
-| [`examples/infer_cli`](examples/infer_cli) | `[.Fs, .Stdio, .Clock, .Env, .Scheduler]` | `~555 KB` native GGUF inference CLI with streaming output, sampling flags, and `--single-thread` vs multi-core `PoolTasks` benchmarking. |
+| [`pkg/blood_infer`](pkg/blood_infer) | `[]` | Pure sans-I/O LLM inference engine supporting SafeTensors (`F32`, `F16`, `BF16`) and GGUF v2/v3 (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K`), hardware `std.simd.i8x16.sdot` / `f16x8` / `f32x8` kernels, multi-core `std.tasks` row parallelism, broad decoder architecture support (Llama, Qwen2/3, Mistral/Mistral3, Gemma/Gemma2/Gemma3, Phi-2/3, Mixtral/Qwen2-MoE/Qwen3-MoE, OLMo2, Granite, StarCoder2, InternLM2, SmolLM3, Yi, DeepSeek), SentencePiece + GPT-2 byte-level BPE tokenizer, and deterministic sampler. |
+| [`examples/infer_cli`](examples/infer_cli) | `[.Fs, .Stdio, .Clock, .Env, .Scheduler]` | `~668 KB` native GGUF inference CLI with streaming output, sampling flags, and `--single-thread` vs multi-core `PoolTasks` benchmarking. |
 
 ## Install
 
@@ -82,16 +82,19 @@ Add it to any MCP client (Claude Code, Cursor, Codex, kiln, etc.):
 
 ## `infer_cli` (Pure-Blood GGUF LLM Runner)
 
-Build a single `~555 KB` native binary (zero `unsafe`, zero FFI) to run real GGUF v2/v3 models (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`) across all CPU cores via `std.tasks.PoolTasks`:
+Build a single `~668 KB` native binary (zero `unsafe`, zero FFI) to run real GGUF v2/v3 models (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K`) across all CPU cores via `std.tasks.PoolTasks`:
 
 ```sh
 blood build infer_cli.main --release -o /tmp/infer_cli
 /tmp/infer_cli --model path/to/model.gguf --prompt "Once upon a time" --max-tokens 64
 ```
 
-Measured on Apple M6 (12 cores, `--release`, hardware `std.simd.i8x16.sdot` + fused `Q/K/V` + fused `gate/up/SwiGLU`):
-- `SmolLM2-135M-Instruct-Q8_0.gguf` (144 MB): `52.9 tok/s` (orig 1-core) → `146.4 tok/s` (1-core `sdot`) → **`216.0 tok/s`** (multi-core, **31.1 GB/s** effective!)
-- `Qwen2.5-0.5B-Instruct-Q4_0.gguf` (428 MB): `11.6 tok/s` (orig 1-core) → `40.7 tok/s` (1-core `sdot`) → **`105.7 tok/s`** (multi-core, **45.2 GB/s** effective!)
+Measured on Apple M6 (12 cores, `--release`, hardware `std.simd.i8x16.sdot` + fused `Q/K/V` + fused `gate/up/GLU`):
+- `SmolLM2-135M-Instruct-Q8_0.gguf` (`llama`, 144 MB): **`272.6 tok/s`** (**39.3 GB/s** effective, `3.9 ms` parse)
+- `SmolLM2-135M-Instruct-Q4_K_M.gguf` (`llama`, 105 MB, `Q5_0`/`Q4_K`/`Q6_K`/`Q8_0`): **`108.6 tok/s`** (`6.0 ms` parse)
+- `Qwen2.5-0.5B-Instruct-Q4_0.gguf` (`qwen2`, 428 MB, QKV bias, 151k vocab): **`122.5 tok/s`** (**52.4 GB/s** effective, `13.3 ms` parse)
+- `Qwen3-0.6B-Q4_K_M.gguf` (`qwen3`, 396 MB, `Q4_K`/`Q6_K`, `head_dim=128`, QK-norm, 151k vocab): **`63.2 tok/s`** (**25.0 GB/s** effective, `15.0 ms` parse)
+- `gemma-3-270m-it-Q8_0.gguf` (`gemma3`, 291 MB, `head_dim=256`, QK-norm, GeGLU, pre/post norms, 5:1 SWA, `rope_theta_swa=10k`, 262k vocab): **`211.1 tok/s`** (**61.4 GB/s** effective, `15.4 ms` parse)
 
 ## Verification
 

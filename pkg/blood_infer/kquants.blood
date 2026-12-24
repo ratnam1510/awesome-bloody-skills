@@ -1,0 +1,409 @@
+/// Pure-Blood GGML K-quant (`Q4_K` and `Q6_K`) dequantizers and fused dot products (`caps: []`).
+///
+/// Unlocks the vast majority of Hugging Face GGUF checkpoints (`Q4_K_M`, `Q4_K_S`, `Q6_K`),
+/// matching `llama.cpp` block layouts bit-for-bit.
+namespace blood_infer;
+
+pub const QK_K: u64 = 256u64
+pub const Q5_0_BLOCK_BYTES: u64 = 22u64
+pub const Q4_K_BLOCK_BYTES: u64 = 144u64
+pub const Q6_K_BLOCK_BYTES: u64 = 210u64
+
+/// Dequantizes one GGML `Q5_0` block (`22 B` -> `32` floats).
+/// Layout: `d: f16 (2B)`, `qh: u32 (4B)`, `qs: [u8; 16]`.
+pub fn dequant_q5_0_block(src: [u8], off: u64, mut dst: [f32]) {
+    let d = f16_to_f32(std.bytes.load_u16_le(src, off))
+    let qh = std.bytes.load_u32_le(src, off + 2u64)
+    let qs_off = off + 6u64
+    let j: u64 = 0u64
+    while j < 16u64 {
+        let q = src[qs_off + j]
+        let ju = j.to_u32()
+        let xh0 = ((qh >> ju) & 1u32) << 4
+        let xh1 = ((qh >> (ju + 16u32)) & 1u32) << 4
+        let v0 = ((q & 15u8).to_u32() | xh0).to_i32() - 16i32
+        let v1 = ((q >> 4).to_u32() | xh1).to_i32() - 16i32
+        dst[j] = v0.to_f32() * d
+        dst[j + 16u64] = v1.to_f32() * d
+        j += 1u64
+    }
+}
+
+/// Fused zero-copy `Q5_0` dot product against `f32` activation vector (`32` elems/block).
+pub fn dot_q5_0_bytes(w_bytes: [u8], w_off: u64, x: [f32]) -> f32 {
+    let blocks = x.len() / QUANT_BLOCK
+    let total: f32 = 0.0f32
+    let b: u64 = 0u64
+    while b < blocks {
+        let off = w_off + b * Q5_0_BLOCK_BYTES
+        let d = f16_to_f32(std.bytes.load_u16_le(w_bytes, off))
+        let qh = std.bytes.load_u32_le(w_bytes, off + 2u64)
+        let qs_off = off + 6u64
+        let xbase = b * QUANT_BLOCK
+        let bsum: f32 = 0.0f32
+        let j: u64 = 0u64
+        while j < 16u64 {
+            let q = w_bytes[qs_off + j]
+            let ju = j.to_u32()
+            let xh0 = ((qh >> ju) & 1u32) << 4
+            let xh1 = ((qh >> (ju + 16u32)) & 1u32) << 4
+            let v0 = ((q & 15u8).to_u32() | xh0).to_i32() - 16i32
+            let v1 = ((q >> 4).to_u32() | xh1).to_i32() - 16i32
+            bsum += v0.to_f32() * x[xbase + j] + v1.to_f32() * x[xbase + j + 16u64]
+            j += 1u64
+        }
+        total += d * bsum
+        b += 1u64
+    }
+    total
+}
+
+/// Hardware `sdot` `Q5_0 × Q8_0` dot product (`32` weights/block, zero-subtraction `xsum` trick).
+pub fn dot_q5_0_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32], xsum: [i32]) -> f32 {
+    let blocks = xd.len()
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let tmp: [u8; 16] = [0u8; 16]
+    let total: f32 = 0.0f32
+    let b: u64 = 0u64
+    while b < blocks {
+        let off = w_off + b * Q5_0_BLOCK_BYTES
+        let d = f16_to_f32(std.bytes.load_u16_le(w_bytes, off))
+        let qh = std.bytes.load_u32_le(w_bytes, off + 2u64)
+        let qs_off = off + 6u64
+        let xbase = b * QUANT_BLOCK
+
+        let j: u64 = 0u64
+        while j < 16u64 {
+            let ju = j.to_u32()
+            tmp[j] = (w_bytes[qs_off + j] & 15u8) | ((((qh >> ju) & 1u32) << 4).to_u8())
+            j += 1u64
+        }
+        let acc = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xbase))
+
+        let j2: u64 = 0u64
+        while j2 < 16u64 {
+            let ju = j2.to_u32() + 16u32
+            tmp[j2] = (w_bytes[qs_off + j2] >> 4) | ((((qh >> ju) & 1u32) << 4).to_u8())
+            j2 += 1u64
+        }
+        acc = std.simd.i8x16.sdot(acc, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xbase + 16u64))
+
+        let dot_i = std.simd.i32x4.reduce_add(acc) - 16i32 * xsum[b]
+        total += dot_i.to_f32() * (d * xd[b])
+        b += 1u64
+    }
+    total
+}
+
+priv fn get_scale_min_k4(j: u64, src: [u8], sc_off: u64) -> (u8, u8) {
+    if j < 4u64 {
+        (src[sc_off + j] & 63u8, src[sc_off + j + 4u64] & 63u8)
+    } else {
+        let d = (src[sc_off + j + 4u64] & 15u8) | ((src[sc_off + j - 4u64] >> 6) << 4)
+        let m = (src[sc_off + j + 4u64] >> 4) | ((src[sc_off + j] >> 6) << 4)
+        (d, m)
+    }
+}
+
+/// Dequantizes one GGML `Q4_K` super-block (`144 B` -> `256` floats).
+/// Layout: `d: f16 (2B)`, `dmin: f16 (2B)`, `scales: [u8; 12]`, `qs: [u8; 128]`.
+pub fn dequant_q4_k_block(src: [u8], off: u64, mut dst: [f32]) {
+    let d = f16_to_f32(std.bytes.load_u16_le(src, off))
+    let dmin = f16_to_f32(std.bytes.load_u16_le(src, off + 2u64))
+    let sc_off = off + 4u64
+    let qs_off = off + 16u64
+
+    let is_idx: u64 = 0u64
+    let out_i: u64 = 0u64
+    let q_idx: u64 = 0u64
+    let j: u64 = 0u64
+    while j < QK_K {
+        let sm0 = get_scale_min_k4(is_idx, src, sc_off)
+        let d1 = d * sm0.0.to_f32()
+        let m1 = dmin * sm0.1.to_f32()
+        let sm1 = get_scale_min_k4(is_idx + 1u64, src, sc_off)
+        let d2 = d * sm1.0.to_f32()
+        let m2 = dmin * sm1.1.to_f32()
+
+        let l: u64 = 0u64
+        while l < 32u64 {
+            let q = src[qs_off + q_idx + l]
+            dst[out_i + l] = d1 * (q & 15u8).to_f32() - m1
+            l += 1u64
+        }
+        let l2: u64 = 0u64
+        while l2 < 32u64 {
+            let q = src[qs_off + q_idx + l2]
+            dst[out_i + 32u64 + l2] = d2 * (q >> 4).to_f32() - m2
+            l2 += 1u64
+        }
+        out_i += 64u64
+        q_idx += 32u64
+        is_idx += 2u64
+        j += 64u64
+    }
+}
+
+/// Fused zero-copy `Q4_K` dot product against `f32` activation vector (`256` elems/block).
+pub fn dot_q4_k_bytes(w_bytes: [u8], w_off: u64, x: [f32]) -> f32 {
+    let blocks = x.len() / QK_K
+    let total: f32 = 0.0f32
+    let b: u64 = 0u64
+    while b < blocks {
+        let off = w_off + b * Q4_K_BLOCK_BYTES
+        let d = f16_to_f32(std.bytes.load_u16_le(w_bytes, off))
+        let dmin = f16_to_f32(std.bytes.load_u16_le(w_bytes, off + 2u64))
+        let sc_off = off + 4u64
+        let qs_off = off + 16u64
+        let xbase = b * QK_K
+
+        let is_idx: u64 = 0u64
+        let q_idx: u64 = 0u64
+        let j: u64 = 0u64
+        while j < QK_K {
+            let sm0 = get_scale_min_k4(is_idx, w_bytes, sc_off)
+            let d1 = d * sm0.0.to_f32()
+            let m1 = dmin * sm0.1.to_f32()
+            let sm1 = get_scale_min_k4(is_idx + 1u64, w_bytes, sc_off)
+            let d2 = d * sm1.0.to_f32()
+            let m2 = dmin * sm1.1.to_f32()
+
+            let sum_q0: f32 = 0.0f32
+            let sum_x0: f32 = 0.0f32
+            let sum_q1: f32 = 0.0f32
+            let sum_x1: f32 = 0.0f32
+            let l: u64 = 0u64
+            while l < 32u64 {
+                let q = w_bytes[qs_off + q_idx + l]
+                let x0 = x[xbase + j + l]
+                let x1 = x[xbase + j + 32u64 + l]
+                sum_q0 += (q & 15u8).to_f32() * x0
+                sum_x0 += x0
+                sum_q1 += (q >> 4).to_f32() * x1
+                sum_x1 += x1
+                l += 1u64
+            }
+            total += d1 * sum_q0 - m1 * sum_x0
+            total += d2 * sum_q1 - m2 * sum_x1
+
+            q_idx += 32u64
+            is_idx += 2u64
+            j += 64u64
+        }
+        b += 1u64
+    }
+    total
+}
+
+/// Dequantizes one GGML `Q6_K` super-block (`210 B` -> `256` floats).
+/// Layout: `ql: [u8; 128]`, `qh: [u8; 64]`, `scales: [i8; 16]`, `d: f16 (2B)`.
+pub fn dequant_q6_k_block(src: [u8], off: u64, mut dst: [f32]) {
+    let ql_off = off
+    let qh_off = off + 128u64
+    let sc_off = off + 192u64
+    let d = f16_to_f32(std.bytes.load_u16_le(src, off + 208u64))
+
+    let half: u64 = 0u64
+    while half < 2u64 {
+        let ql_b = ql_off + half * 64u64
+        let qh_b = qh_off + half * 32u64
+        let sc_b = sc_off + half * 8u64
+        let y_b = half * 128u64
+
+        let l: u64 = 0u64
+        while l < 32u64 {
+            let is_g = l / 16u64
+            let qlo0 = src[ql_b + l]
+            let qlo1 = src[ql_b + l + 32u64]
+            let qhi = src[qh_b + l]
+            let q1 = ((qlo0 & 15u8) | ((qhi & 3u8) << 4)).to_i32() - 32i32
+            let q2 = ((qlo1 & 15u8) | (((qhi >> 2) & 3u8) << 4)).to_i32() - 32i32
+            let q3 = ((qlo0 >> 4) | (((qhi >> 4) & 3u8) << 4)).to_i32() - 32i32
+            let q4 = ((qlo1 >> 4) | (((qhi >> 6) & 3u8) << 4)).to_i32() - 32i32
+
+            dst[y_b + l] = d * read_i8(src, sc_b + is_g).to_f32() * q1.to_f32()
+            dst[y_b + l + 32u64] = d * read_i8(src, sc_b + is_g + 2u64).to_f32() * q2.to_f32()
+            dst[y_b + l + 64u64] = d * read_i8(src, sc_b + is_g + 4u64).to_f32() * q3.to_f32()
+            dst[y_b + l + 96u64] = d * read_i8(src, sc_b + is_g + 6u64).to_f32() * q4.to_f32()
+            l += 1u64
+        }
+        half += 1u64
+    }
+}
+
+/// Fused zero-copy `Q6_K` dot product against `f32` activation vector (`256` elems/block).
+pub fn dot_q6_k_bytes(w_bytes: [u8], w_off: u64, x: [f32]) -> f32 {
+    let blocks = x.len() / QK_K
+    let total: f32 = 0.0f32
+    let b: u64 = 0u64
+    while b < blocks {
+        let off = w_off + b * Q6_K_BLOCK_BYTES
+        let ql_off = off
+        let qh_off = off + 128u64
+        let sc_off = off + 192u64
+        let d = f16_to_f32(std.bytes.load_u16_le(w_bytes, off + 208u64))
+        let xbase = b * QK_K
+
+        let half: u64 = 0u64
+        while half < 2u64 {
+            let ql_b = ql_off + half * 64u64
+            let qh_b = qh_off + half * 32u64
+            let sc_b = sc_off + half * 8u64
+            let x_b = xbase + half * 128u64
+
+            let bsum: f32 = 0.0f32
+            let l: u64 = 0u64
+            while l < 32u64 {
+                let is_g = l / 16u64
+                let qlo0 = w_bytes[ql_b + l]
+                let qlo1 = w_bytes[ql_b + l + 32u64]
+                let qhi = w_bytes[qh_b + l]
+                let q1 = ((qlo0 & 15u8) | ((qhi & 3u8) << 4)).to_i32() - 32i32
+                let q2 = ((qlo1 & 15u8) | (((qhi >> 2) & 3u8) << 4)).to_i32() - 32i32
+                let q3 = ((qlo0 >> 4) | (((qhi >> 4) & 3u8) << 4)).to_i32() - 32i32
+                let q4 = ((qlo1 >> 4) | (((qhi >> 6) & 3u8) << 4)).to_i32() - 32i32
+
+                bsum += read_i8(w_bytes, sc_b + is_g).to_f32() * q1.to_f32() * x[x_b + l]
+                bsum += read_i8(w_bytes, sc_b + is_g + 2u64).to_f32() * q2.to_f32() * x[x_b + l + 32u64]
+                bsum += read_i8(w_bytes, sc_b + is_g + 4u64).to_f32() * q3.to_f32() * x[x_b + l + 64u64]
+                bsum += read_i8(w_bytes, sc_b + is_g + 6u64).to_f32() * q4.to_f32() * x[x_b + l + 96u64]
+                l += 1u64
+            }
+            total += d * bsum
+            half += 1u64
+        }
+        b += 1u64
+    }
+    total
+}
+
+/// Hardware `sdot` `Q4_K × Q8_0` dot product (`256` weights per super-block).
+pub fn dot_q4_k_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32], xsum: [i32]) -> f32 {
+    let blocks = xd.len() / 8u64
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let tmp: [u8; 16] = [0u8; 16]
+    let mask = 0x0F0F_0F0F_0F0F_0F0Fu64
+    let total: f32 = 0.0f32
+    let b: u64 = 0u64
+    while b < blocks {
+        let off = w_off + b * Q4_K_BLOCK_BYTES
+        let d = f16_to_f32(std.bytes.load_u16_le(w_bytes, off))
+        let dmin = f16_to_f32(std.bytes.load_u16_le(w_bytes, off + 2u64))
+        let sc_off = off + 4u64
+        let qs_off = off + 16u64
+        let xblk_base = b * 8u64
+
+        let grp: u64 = 0u64
+        while grp < 4u64 {
+            let sm0 = get_scale_min_k4(grp * 2u64, w_bytes, sc_off)
+            let sm1 = get_scale_min_k4(grp * 2u64 + 1u64, w_bytes, sc_off)
+            let qbase = qs_off + grp * 32u64
+            let xb0 = xblk_base + grp * 2u64
+            let xb1 = xb0 + 1u64
+            let xq0 = xb0 * QUANT_BLOCK
+            let xq1 = xb1 * QUANT_BLOCK
+
+            // Process 32 packed bytes -> 32 low nibbles dot xq0, 32 high nibbles dot xq1
+            let p0 = std.bytes.load_u64_le(w_bytes, qbase)
+            let p1 = std.bytes.load_u64_le(w_bytes, qbase + 8u64)
+            let p2 = std.bytes.load_u64_le(w_bytes, qbase + 16u64)
+            let p3 = std.bytes.load_u64_le(w_bytes, qbase + 24u64)
+
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, p0 & mask)
+            std.bytes.store_u64_le_slice(mut tmp, 8u64, p1 & mask)
+            let acc_lo = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq0))
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, p2 & mask)
+            std.bytes.store_u64_le_slice(mut tmp, 8u64, p3 & mask)
+            acc_lo = std.simd.i8x16.sdot(acc_lo, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq0 + 16u64))
+
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (p0 >> 4) & mask)
+            std.bytes.store_u64_le_slice(mut tmp, 8u64, (p1 >> 4) & mask)
+            let acc_hi = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq1))
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (p2 >> 4) & mask)
+            std.bytes.store_u64_le_slice(mut tmp, 8u64, (p3 >> 4) & mask)
+            acc_hi = std.simd.i8x16.sdot(acc_hi, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq1 + 16u64))
+
+            let sum0 = std.simd.i32x4.reduce_add(acc_lo).to_f32()
+            let sum1 = std.simd.i32x4.reduce_add(acc_hi).to_f32()
+            total += xd[xb0] * (d * sm0.0.to_f32() * sum0 - dmin * sm0.1.to_f32() * xsum[xb0].to_f32())
+            total += xd[xb1] * (d * sm1.0.to_f32() * sum1 - dmin * sm1.1.to_f32() * xsum[xb1].to_f32())
+            grp += 1u64
+        }
+        b += 1u64
+    }
+    total
+}
+
+priv fn unpack_q6_i8_u64(lo: u64, hi_bits: u64) -> u64 {
+    let m4 = 0x0F0F_0F0F_0F0F_0F0Fu64
+    let m2 = 0x0303_0303_0303_0303u64
+    let m80 = 0x8080_8080_8080_8080u64
+    let m20 = 0x2020_2020_2020_2020u64
+    let u = (lo & m4) | ((hi_bits & m2) << 4)
+    // Branchless per-byte subtract 32: (u|0x80) >= 0x80 so subtracting 0x20 never borrows.
+    ((u | m80) - m20) ^ m80
+}
+
+/// Hardware `sdot` `Q6_K × Q8_0` dot product (`256` weights per super-block).
+pub fn dot_q6_k_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32]) -> f32 {
+    let blocks = xd.len() / 8u64
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let tmp: [u8; 16] = [0u8; 16]
+    let total: f32 = 0.0f32
+    let b: u64 = 0u64
+    while b < blocks {
+        let off = w_off + b * Q6_K_BLOCK_BYTES
+        let ql_off = off
+        let qh_off = off + 128u64
+        let sc_off = off + 192u64
+        let d = f16_to_f32(std.bytes.load_u16_le(w_bytes, off + 208u64))
+        let xblk_base = b * 8u64
+
+        let half: u64 = 0u64
+        while half < 2u64 {
+            let ql_b = ql_off + half * 64u64
+            let qh_b = qh_off + half * 32u64
+            let sc_b = sc_off + half * 8u64
+            let xblk = xblk_base + half * 4u64
+            let x_b = xblk * QUANT_BLOCK
+            let hsum: f32 = 0.0f32
+
+            let seg: u64 = 0u64
+            while seg < 2u64 {
+                let s16 = seg * 16u64
+                let qlo0_a = std.bytes.load_u64_le(w_bytes, ql_b + s16)
+                let qlo0_b = std.bytes.load_u64_le(w_bytes, ql_b + s16 + 8u64)
+                let qlo1_a = std.bytes.load_u64_le(w_bytes, ql_b + 32u64 + s16)
+                let qlo1_b = std.bytes.load_u64_le(w_bytes, ql_b + 32u64 + s16 + 8u64)
+                let qhi_a = std.bytes.load_u64_le(w_bytes, qh_b + s16)
+                let qhi_b = std.bytes.load_u64_le(w_bytes, qh_b + s16 + 8u64)
+
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(qlo0_a, qhi_a))
+                std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(qlo0_b, qhi_b))
+                let a1 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, x_b + s16))
+
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(qlo1_a, qhi_a >> 2))
+                std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(qlo1_b, qhi_b >> 2))
+                let a2 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, x_b + 32u64 + s16))
+
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(qlo0_a >> 4, qhi_a >> 4))
+                std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(qlo0_b >> 4, qhi_b >> 4))
+                let a3 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, x_b + 64u64 + s16))
+
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(qlo1_a >> 4, qhi_a >> 6))
+                std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(qlo1_b >> 4, qhi_b >> 6))
+                let a4 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, x_b + 96u64 + s16))
+
+                hsum += std.simd.i32x4.reduce_add(a1).to_f32() * (read_i8(w_bytes, sc_b + seg).to_f32() * xd[xblk])
+                hsum += std.simd.i32x4.reduce_add(a2).to_f32() * (read_i8(w_bytes, sc_b + seg + 2u64).to_f32() * xd[xblk + 1u64])
+                hsum += std.simd.i32x4.reduce_add(a3).to_f32() * (read_i8(w_bytes, sc_b + seg + 4u64).to_f32() * xd[xblk + 2u64])
+                hsum += std.simd.i32x4.reduce_add(a4).to_f32() * (read_i8(w_bytes, sc_b + seg + 6u64).to_f32() * xd[xblk + 3u64])
+                seg += 1u64
+            }
+            total += d * hsum
+            half += 1u64
+        }
+        b += 1u64
+    }
+    total
+}

@@ -1,0 +1,567 @@
+/// Independent Python float32 reference parity tests for K-quants (`Q4_K`, `Q6_K`)
+/// and multi-architecture transformer support (Qwen3, Gemma2/3, Phi-3, MoE, Granite, auto-detect).
+namespace blood_infer;
+
+priv fn approx_a(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn det_mat_sin(rows: u64, cols: u64, seed: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(rows * cols)
+    let r: u64 = 0u64
+    while r < rows {
+        let c: u64 = 0u64
+        while c < cols {
+            let idx = (r * cols + c + 1u64).to_f64()
+            out.push((std.f64.sin(idx * 0.13 + seed) * 0.35).to_f32())
+            c += 1u64
+        }
+        r += 1u64
+    }
+    out
+}
+
+priv fn det_vec_cos(n: u64, seed: f64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push((std.f64.cos((i + 1u64).to_f64() * 0.19 + seed) * 0.25).to_f32())
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_f32_a(mut out: std.bytes.Bytes, vs: [f32]) {
+    for v in vs { push_f32_le(mut out, v) }
+}
+
+priv fn push_gs(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    push_u64_le(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn push_gu32(mut out: std.bytes.Bytes, k: str, v: u32) {
+    push_gs(mut out, k)
+    push_u32_le(mut out, 4u32)
+    push_u32_le(mut out, v)
+}
+
+priv fn push_gf32(mut out: std.bytes.Bytes, k: str, v: f32) {
+    push_gs(mut out, k)
+    push_u32_le(mut out, 6u32)
+    push_f32_le(mut out, v)
+}
+
+priv fn push_gt(
+    mut desc: std.bytes.Bytes,
+    mut payload: std.bytes.Bytes,
+    name: str,
+    dims: [u64],
+    vals: [f32],
+) {
+    let rel_off = payload.len()
+    push_f32_a(mut payload, vals)
+    push_gs(mut desc, name)
+    push_u32_le(mut desc, dims.len().to_u32())
+    for d in dims { push_u64_le(mut desc, d) }
+    push_u32_le(mut desc, 0u32) // F32
+    push_u64_le(mut desc, rel_off)
+}
+
+priv fn add_st_a(
+    mut w: std.json.Writer,
+    mut payload: std.bytes.Bytes,
+    name: str,
+    shape: [u64],
+    vals: [f32],
+) {
+    let start = payload.len()
+    push_f32_a(mut payload, vals)
+    let end = payload.len()
+    w.key(name)
+    w.begin_object()
+    w.field_str("dtype", "F32")
+    w.key("shape")
+    w.begin_array()
+    for d in shape { w.u64(d) }
+    w.end_array()
+    w.key("data_offsets")
+    w.begin_array()
+    w.u64(start)
+    w.u64(end)
+    w.end_array()
+    w.end_object()
+}
+
+priv fn assert_logits_and_par(
+    model: Model,
+    raw: [u8],
+    tokens: [u64],
+    expected: [f32],
+    tol: f32,
+) fails { Error } {
+    let kv = KvCache.new(model.config)
+    let sc = Scratch.new(model.config)
+    let pos: u64 = 0u64
+    for tok in tokens {
+        model.forward_token(raw, mut kv, mut sc, tok, pos)?
+        pos += 1u64
+    }
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert approx_a(sc.logits[i], expected[i], tol)
+        i += 1u64
+    }
+
+    let kv_par = KvCache.new(model.config)
+    let sc_par = Scratch.new(model.config)
+    provide { std.tasks.Tasks.Deterministic } {
+        let p: u64 = 0u64
+        for tok in tokens {
+            model.forward_token_par(raw, mut kv_par, mut sc_par, tok, p)?
+            p += 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < expected.len() {
+        assert approx_a(sc_par.logits[j], sc.logits[j], 1.0e-5f32)
+        j += 1u64
+    }
+}
+
+test "Q5_0 dequant, scalar dot, and hardware sdot match Python reference" {
+    let q5 = std.bytes.Bytes.new()
+    push_u16_le(mut q5, f32_to_f16(0.125f32))
+    push_u32_le(mut q5, 0xA53C_965Au32)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        q5.push_byte(((i * 29u64 + 13u64) & 255u64).to_u8())
+        i += 1u64
+    }
+    assert q5.len() == Q5_0_BLOCK_BYTES
+
+    let vals: [f32; 32] = [0.0f32; 32]
+    dequant_q5_0_block(q5.view_of(), 0u64, mut vals)
+    assert approx_a(vals[0], -0.375f32, 1.0e-4f32)
+    assert approx_a(vals[15], 0.0f32, 1.0e-4f32)
+    assert approx_a(vals[16], -2.0f32, 1.0e-4f32)
+    assert approx_a(vals[31], 1.5f32, 1.0e-4f32)
+
+    let x: Vec<f32> = Vec.with_capacity(32u64)
+    let xi: u64 = 0u64
+    while xi < 32u64 {
+        x.push((std.f64.sin((xi + 1u64).to_f64() * 0.23) * 0.9).to_f32())
+        xi += 1u64
+    }
+    assert approx_a(dot_q5_0_bytes(q5.view_of(), 0u64, x.view_of()), 1.491413f32, 1.0e-4f32)
+
+    let xq: [i8; 32] = [0i8; 32]
+    let xd: [f32; 1] = [0.0f32; 1]
+    let xsum: [i32; 1] = [0i32; 1]
+    quantize_x_q8_0(x.view_of(), mut xq, mut xd, mut xsum)
+    assert approx_a(dot_q5_0_q8_0(q5.view_of(), 0u64, xq, xd, xsum), 1.491413f32, 0.05f32)
+}
+
+test "Q4_K dequant, scalar dot, and hardware sdot match Python reference" {
+    let q4k = std.bytes.Bytes.new()
+    push_u16_le(mut q4k, f32_to_f16(0.25f32))
+    push_u16_le(mut q4k, f32_to_f16(0.125f32))
+    let si: u64 = 0u64
+    while si < 12u64 {
+        q4k.push_byte(((si * 37u64 + 19u64) & 255u64).to_u8())
+        si += 1u64
+    }
+    let qi: u64 = 0u64
+    while qi < 128u64 {
+        q4k.push_byte(((qi * 53u64 + 7u64) & 255u64).to_u8())
+        qi += 1u64
+    }
+    assert q4k.len() == Q4_K_BLOCK_BYTES
+
+    let vals: [f32; 256] = [0.0f32; 256]
+    dequant_q4_k_block(q4k.view_of(), 0u64, mut vals)
+    assert approx_a(vals[0], 28.375f32, 1.0e-4f32)
+    assert approx_a(vals[63], 96.5f32, 1.0e-4f32)
+    assert approx_a(vals[128], 14.875f32, 1.0e-4f32)
+    assert approx_a(vals[255], 51.25f32, 1.0e-4f32)
+
+    let x: Vec<f32> = Vec.with_capacity(256u64)
+    let xi: u64 = 0u64
+    while xi < 256u64 {
+        x.push((std.f64.sin((xi + 1u64).to_f64() * 0.17) * 0.8).to_f32())
+        xi += 1u64
+    }
+    let d_scalar = dot_q4_k_bytes(q4k.view_of(), 0u64, x.view_of())
+    assert approx_a(d_scalar, 739.062916f32, 0.01f32)
+
+    let xq: [i8; 256] = [0i8; 256]
+    let xd: [f32; 8] = [0.0f32; 8]
+    let xsum: [i32; 8] = [0i32; 8]
+    quantize_x_q8_0(x.view_of(), mut xq, mut xd, mut xsum)
+    let d_sdot = dot_q4_k_q8_0(q4k.view_of(), 0u64, xq, xd, xsum)
+    assert approx_a(d_sdot, 739.062916f32, 1.5f32)
+}
+
+test "Q6_K dequant, scalar dot, and hardware sdot match Python reference" {
+    let q6k = std.bytes.Bytes.new()
+    let li: u64 = 0u64
+    while li < 128u64 {
+        q6k.push_byte(((li * 73u64 + 11u64) & 255u64).to_u8())
+        li += 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < 64u64 {
+        q6k.push_byte(((hi * 41u64 + 29u64) & 255u64).to_u8())
+        hi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < 16u64 {
+        let v = ((si * 5u64) % 31u64).to_i32() - 15i32
+        q6k.push_byte((v & 255i32).to_u8())
+        si += 1u64
+    }
+    push_u16_le(mut q6k, f32_to_f16(0.0625f32))
+    assert q6k.len() == Q6_K_BLOCK_BYTES
+
+    let vals: [f32; 256] = [0.0f32; 256]
+    dequant_q6_k_block(q6k.view_of(), 0u64, mut vals)
+    assert approx_a(vals[0], 4.6875f32, 1.0e-4f32)
+    assert approx_a(vals[31], 18.75f32, 1.0e-4f32)
+    assert approx_a(vals[127], 22.0f32, 1.0e-4f32)
+    assert approx_a(vals[255], 3.5f32, 1.0e-4f32)
+
+    let x: Vec<f32> = Vec.with_capacity(256u64)
+    let xi: u64 = 0u64
+    while xi < 256u64 {
+        x.push((std.f64.sin((xi + 1u64).to_f64() * 0.17) * 0.8).to_f32())
+        xi += 1u64
+    }
+    let d_scalar = dot_q6_k_bytes(q6k.view_of(), 0u64, x.view_of())
+    assert approx_a(d_scalar, 38.293192f32, 0.01f32)
+
+    let xq: [i8; 256] = [0i8; 256]
+    let xd: [f32; 8] = [0.0f32; 8]
+    let xsum: [i32; 8] = [0i32; 8]
+    quantize_x_q8_0(x.view_of(), mut xq, mut xd, mut xsum)
+    let d_sdot = dot_q6_k_q8_0(q6k.view_of(), 0u64, xq, xd)
+    assert approx_a(d_sdot, 38.293192f32, 0.5f32)
+}
+
+test "Qwen3 GGUF (explicit head_dim + QK-norm + NeoX RoPE) matches Python reference" {
+    let desc = std.bytes.Bytes.new()
+    let payload = std.bytes.Bytes.new()
+    push_gt(mut desc, mut payload, "token_embd.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 1.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_norm.weight", [4u64], [1.0f32, 1.1f32, 1.2f32, 1.3f32])
+    push_gt(mut desc, mut payload, "blk.0.attn_q_norm.weight", [4u64], [0.8f32, 0.95f32, 1.1f32, 1.25f32])
+    push_gt(mut desc, mut payload, "blk.0.attn_k_norm.weight", [4u64], [0.9f32, 1.0f32, 1.1f32, 1.2f32])
+    push_gt(mut desc, mut payload, "blk.0.attn_q.weight", [4u64, 8u64], det_mat_sin(8u64, 4u64, 2.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_k.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 3.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_v.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 4.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_output.weight", [8u64, 4u64], det_mat_sin(4u64, 8u64, 5.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_norm.weight", [4u64], [1.05f32, 1.0f32, 0.95f32, 0.9f32])
+    push_gt(mut desc, mut payload, "blk.0.ffn_gate.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 6.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_up.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 7.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_down.weight", [6u64, 4u64], det_mat_sin(4u64, 6u64, 8.0).view_of())
+    push_gt(mut desc, mut payload, "output_norm.weight", [4u64], [1.0f32, 1.05f32, 1.1f32, 1.15f32])
+    push_gt(mut desc, mut payload, "output.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 9.0).view_of())
+
+    let out = std.bytes.Bytes.new()
+    push_u32_le(mut out, GGUF_MAGIC)
+    push_u32_le(mut out, 3u32)
+    push_u64_le(mut out, 14u64)
+    push_u64_le(mut out, 10u64)
+    push_gs(mut out, "general.architecture"); push_u32_le(mut out, 8u32); push_gs(mut out, "qwen3")
+    push_gu32(mut out, "qwen3.embedding_length", 4u32)
+    push_gu32(mut out, "qwen3.feed_forward_length", 6u32)
+    push_gu32(mut out, "qwen3.block_count", 1u32)
+    push_gu32(mut out, "qwen3.attention.head_count", 2u32)
+    push_gu32(mut out, "qwen3.attention.head_count_kv", 1u32)
+    push_gu32(mut out, "qwen3.attention.key_length", 4u32)
+    push_gu32(mut out, "qwen3.context_length", 8u32)
+    push_gf32(mut out, "qwen3.attention.layer_norm_rms_epsilon", 1.0e-6f32)
+    push_gf32(mut out, "qwen3.rope.freq_base", 1_000_000.0f32)
+    out.push_bytes(desc.view_of())
+    while (out.len() % 32u64) != 0u64 { out.push_byte(0u8) }
+    out.push_bytes(payload.view_of())
+
+    let g = GgufFile.parse(out.view_of())?
+    let model = Model.from_gguf(g, out.view_of())?
+    assert model.config.arch == "qwen3"
+    assert model.config.head_dim() == 4u64 && model.config.q_dim() == 8u64
+    assert model.config.has_qk_norm && model.config.neox_rope
+
+    let expected: [f32; 6] = [0.102522f32, 0.436181f32, 0.654531f32, 0.699848f32, 0.560152f32, 0.272373f32]
+    assert_logits_and_par(model, out.view_of(), [1u64, 3u64], expected, 1.0e-4f32)?
+}
+
+test "Gemma2 SafeTensors (GeGLU, +1 norm offset, softcaps, post-norms, alternating SWA) matches Python reference" {
+    let payload = std.bytes.Bytes.new()
+    let hw = std.json.Writer.new()
+    hw.begin_object()
+    add_st_a(mut hw, mut payload, "model.embed_tokens.weight", [6u64, 4u64], det_mat_sin(6u64, 4u64, 1.0).view_of())
+    let l: u64 = 0u64
+    while l < 2u64 {
+        let p = "model.layers.$l"
+        let sd = (l * 20u64).to_f64()
+        add_st_a(mut hw, mut payload, "$p.input_layernorm.weight", [4u64], [0.0f32, 0.1f32, 0.2f32, 0.3f32])
+        add_st_a(mut hw, mut payload, "$p.post_attention_layernorm.weight", [4u64], [-0.05f32, 0.0f32, 0.05f32, 0.1f32])
+        add_st_a(mut hw, mut payload, "$p.self_attn.q_proj.weight", [8u64, 4u64], det_mat_sin(8u64, 4u64, sd + 2.0).view_of())
+        add_st_a(mut hw, mut payload, "$p.self_attn.k_proj.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, sd + 3.0).view_of())
+        add_st_a(mut hw, mut payload, "$p.self_attn.v_proj.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, sd + 4.0).view_of())
+        add_st_a(mut hw, mut payload, "$p.self_attn.o_proj.weight", [4u64, 8u64], det_mat_sin(4u64, 8u64, sd + 5.0).view_of())
+        add_st_a(mut hw, mut payload, "$p.pre_feedforward_layernorm.weight", [4u64], [0.0f32, 0.08f32, 0.16f32, 0.24f32])
+        add_st_a(mut hw, mut payload, "$p.post_feedforward_layernorm.weight", [4u64], [0.06f32, 0.02f32, -0.02f32, -0.06f32])
+        add_st_a(mut hw, mut payload, "$p.mlp.gate_proj.weight", [6u64, 4u64], det_mat_sin(6u64, 4u64, sd + 6.0).view_of())
+        add_st_a(mut hw, mut payload, "$p.mlp.up_proj.weight", [6u64, 4u64], det_mat_sin(6u64, 4u64, sd + 7.0).view_of())
+        add_st_a(mut hw, mut payload, "$p.mlp.down_proj.weight", [4u64, 6u64], det_mat_sin(4u64, 6u64, sd + 8.0).view_of())
+        l += 1u64
+    }
+    add_st_a(mut hw, mut payload, "model.norm.weight", [4u64], [0.0f32, 0.05f32, 0.1f32, 0.15f32])
+    hw.end_object()
+    let header = hw.finish()
+    let raw = std.bytes.Bytes.new()
+    push_u64_le(mut raw, header.len())
+    raw.push_str(header)
+    raw.push_bytes(payload.view_of())
+
+    let st = SafeTensors.parse(raw.view_of())?
+    let cfg = ModelConfig {
+        vocab_size: 6u64,
+        hidden_dim: 4u64,
+        intermediate_dim: 6u64,
+        n_layers: 2u64,
+        n_heads: 2u64,
+        n_kv_heads: 1u64,
+        max_seq_len: 8u64,
+        rms_norm_eps: 1.0e-6f32,
+        rope_theta: 10_000.0f32,
+        neox_rope: true,
+        tie_embeddings: true,
+        arch: "gemma2",
+        head_dim_override: 4u64,
+        activation: .GeluTanh,
+        norm_weight_offset: 1.0f32,
+        embed_scale: 2.0f32,
+        attn_scale_override: 0.5f32,
+        attn_logit_softcap: 50.0f32,
+        final_logit_softcap: 30.0f32,
+        sliding_window: 2u64,
+        swa_pattern: 2u64,
+        has_post_norms: true,
+    }
+    assert cfg.layer_uses_swa(0u64) && !cfg.layer_uses_swa(1u64)
+    let model = Model.from_safetensors(st, cfg, raw.view_of())?
+    let expected: [f32; 6] = [-1.284245f32, -1.272053f32, -0.923826f32, -0.331105f32, 0.3494f32, 0.937273f32]
+    assert_logits_and_par(model, raw.view_of(), [0u64, 2u64, 4u64], expected, 1.0e-4f32)?
+}
+
+test "Phi-3 GGUF (fused attn_qkv + fused ffn_up + partial RoPE) matches Python reference" {
+    // Concatenate Q (8x8), K (4x8), V (4x8) -> attn_qkv (16x8)
+    let qkv: Vec<f32> = []
+    for x in det_mat_sin(8u64, 8u64, 2.0) { qkv.push(x) }
+    for x in det_mat_sin(4u64, 8u64, 3.0) { qkv.push(x) }
+    for x in det_mat_sin(4u64, 8u64, 4.0) { qkv.push(x) }
+    // Concatenate Gate (6x8), Up (6x8) -> ffn_up (12x8)
+    let gu: Vec<f32> = []
+    for x in det_mat_sin(6u64, 8u64, 6.0) { gu.push(x) }
+    for x in det_mat_sin(6u64, 8u64, 7.0) { gu.push(x) }
+
+    let desc = std.bytes.Bytes.new()
+    let payload = std.bytes.Bytes.new()
+    push_gt(mut desc, mut payload, "token_embd.weight", [8u64, 6u64], det_mat_sin(6u64, 8u64, 1.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_norm.weight", [8u64], [1.0f32, 1.05f32, 1.1f32, 1.15f32, 1.2f32, 1.25f32, 1.3f32, 1.35f32])
+    push_gt(mut desc, mut payload, "blk.0.attn_qkv.weight", [8u64, 16u64], qkv.view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_output.weight", [8u64, 8u64], det_mat_sin(8u64, 8u64, 5.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_norm.weight", [8u64], [1.0f32, 0.97f32, 0.94f32, 0.91f32, 0.88f32, 0.85f32, 0.82f32, 0.79f32])
+    push_gt(mut desc, mut payload, "blk.0.ffn_up.weight", [8u64, 12u64], gu.view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_down.weight", [6u64, 8u64], det_mat_sin(8u64, 6u64, 8.0).view_of())
+    push_gt(mut desc, mut payload, "output_norm.weight", [8u64], [1.0f32, 1.02f32, 1.04f32, 1.06f32, 1.08f32, 1.1f32, 1.12f32, 1.14f32])
+    push_gt(mut desc, mut payload, "output.weight", [8u64, 6u64], det_mat_sin(6u64, 8u64, 9.0).view_of())
+
+    let out = std.bytes.Bytes.new()
+    push_u32_le(mut out, GGUF_MAGIC)
+    push_u32_le(mut out, 3u32)
+    push_u64_le(mut out, 9u64)
+    push_u64_le(mut out, 8u64)
+    push_gs(mut out, "general.architecture"); push_u32_le(mut out, 8u32); push_gs(mut out, "phi3")
+    push_gu32(mut out, "phi3.embedding_length", 8u32)
+    push_gu32(mut out, "phi3.feed_forward_length", 6u32)
+    push_gu32(mut out, "phi3.block_count", 1u32)
+    push_gu32(mut out, "phi3.attention.head_count", 2u32)
+    push_gu32(mut out, "phi3.attention.head_count_kv", 1u32)
+    push_gu32(mut out, "phi3.rope.dimension_count", 2u32)
+    push_gu32(mut out, "phi3.context_length", 8u32)
+    out.push_bytes(desc.view_of())
+    while (out.len() % 32u64) != 0u64 { out.push_byte(0u8) }
+    out.push_bytes(payload.view_of())
+
+    let g = GgufFile.parse(out.view_of())?
+    let model = Model.from_gguf(g, out.view_of())?
+    assert model.config.arch == "phi3" && model.config.rope_dim == 2u64 && model.config.neox_rope
+
+    let expected: [f32; 6] = [-0.457205f32, -1.26975f32, -0.828341f32, 0.431104f32, 1.264808f32, 0.849439f32]
+    assert_logits_and_par(model, out.view_of(), [2u64, 5u64], expected, 1.0e-4f32)?
+}
+
+test "MoE GGUF (4 experts, top-2, 3D stacked tensors + gated shared expert) matches Python reference" {
+    let g_exps: Vec<f32> = []
+    let u_exps: Vec<f32> = []
+    let d_exps: Vec<f32> = []
+    let e: u64 = 0u64
+    while e < 4u64 {
+        let ef = e.to_f64() * 3.0
+        for x in det_mat_sin(4u64, 4u64, 11.0 + ef) { g_exps.push(x) }
+        for x in det_mat_sin(4u64, 4u64, 12.0 + ef) { u_exps.push(x) }
+        for x in det_mat_sin(4u64, 4u64, 13.0 + ef) { d_exps.push(x) }
+        e += 1u64
+    }
+
+    let desc = std.bytes.Bytes.new()
+    let payload = std.bytes.Bytes.new()
+    push_gt(mut desc, mut payload, "token_embd.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 1.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.0.attn_q.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 2.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_k.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 3.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_v.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 4.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_output.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 5.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.0.ffn_gate_inp.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 10.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_gate_exps.weight", [4u64, 4u64, 4u64], g_exps.view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_up_exps.weight", [4u64, 4u64, 4u64], u_exps.view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_down_exps.weight", [4u64, 4u64, 4u64], d_exps.view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_gate_shexp.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 30.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_up_shexp.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 31.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_down_shexp.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 32.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_gate_inp_shexp.weight", [4u64], det_vec_cos(4u64, 33.0).view_of())
+    push_gt(mut desc, mut payload, "output_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "output.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 9.0).view_of())
+
+    let out = std.bytes.Bytes.new()
+    push_u32_le(mut out, GGUF_MAGIC)
+    push_u32_le(mut out, 3u32)
+    push_u64_le(mut out, 17u64)
+    push_u64_le(mut out, 11u64)
+    push_gs(mut out, "general.architecture"); push_u32_le(mut out, 8u32); push_gs(mut out, "qwen2moe")
+    push_gu32(mut out, "qwen2moe.embedding_length", 4u32)
+    push_gu32(mut out, "qwen2moe.feed_forward_length", 4u32)
+    push_gu32(mut out, "qwen2moe.block_count", 1u32)
+    push_gu32(mut out, "qwen2moe.attention.head_count", 2u32)
+    push_gu32(mut out, "qwen2moe.attention.head_count_kv", 2u32)
+    push_gu32(mut out, "qwen2moe.expert_count", 4u32)
+    push_gu32(mut out, "qwen2moe.expert_used_count", 2u32)
+    push_gu32(mut out, "qwen2moe.expert_feed_forward_length", 4u32)
+    push_gu32(mut out, "qwen2moe.expert_shared_feed_forward_length", 4u32)
+    push_gu32(mut out, "qwen2moe.context_length", 8u32)
+    out.push_bytes(desc.view_of())
+    while (out.len() % 32u64) != 0u64 { out.push_byte(0u8) }
+    out.push_bytes(payload.view_of())
+
+    let g = GgufFile.parse(out.view_of())?
+    let model = Model.from_gguf(g, out.view_of())?
+    assert model.config.n_experts == 4u64 && model.config.n_experts_used == 2u64
+    assert model.config.shared_intermediate_dim == 4u64
+
+    let expected: [f32; 6] = [0.206488f32, 0.157069f32, 0.066127f32, -0.042296f32, -0.139538f32, -0.199891f32]
+    assert_logits_and_par(model, out.view_of(), [1u64, 4u64], expected, 1.0e-4f32)?
+}
+
+test "Granite GGUF (embed_scale, residual_scale, logit_scale) matches Python reference" {
+    let desc = std.bytes.Bytes.new()
+    let payload = std.bytes.Bytes.new()
+    push_gt(mut desc, mut payload, "token_embd.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 1.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.0.attn_q.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 2.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_k.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 3.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_v.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 4.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_output.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 5.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.0.ffn_gate.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 6.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_up.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 7.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_down.weight", [6u64, 4u64], det_mat_sin(4u64, 6u64, 8.0).view_of())
+    push_gt(mut desc, mut payload, "output_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "output.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 9.0).view_of())
+
+    let out = std.bytes.Bytes.new()
+    push_u32_le(mut out, GGUF_MAGIC)
+    push_u32_le(mut out, 3u32)
+    push_u64_le(mut out, 12u64)
+    push_u64_le(mut out, 10u64)
+    push_gs(mut out, "general.architecture"); push_u32_le(mut out, 8u32); push_gs(mut out, "granite")
+    push_gu32(mut out, "granite.embedding_length", 4u32)
+    push_gu32(mut out, "granite.feed_forward_length", 6u32)
+    push_gu32(mut out, "granite.block_count", 1u32)
+    push_gu32(mut out, "granite.attention.head_count", 2u32)
+    push_gu32(mut out, "granite.attention.head_count_kv", 2u32)
+    push_gu32(mut out, "granite.context_length", 8u32)
+    push_gf32(mut out, "granite.embedding_scale", 12.0f32)
+    push_gf32(mut out, "granite.residual_scale", 0.22f32)
+    push_gf32(mut out, "granite.logit_scale", 16.0f32)
+    out.push_bytes(desc.view_of())
+    while (out.len() % 32u64) != 0u64 { out.push_byte(0u8) }
+    out.push_bytes(payload.view_of())
+
+    let g = GgufFile.parse(out.view_of())?
+    let model = Model.from_gguf(g, out.view_of())?
+    assert approx_a(model.config.embed_scale, 12.0f32, 1.0e-5f32)
+    assert approx_a(model.config.residual_scale, 0.22f32, 1.0e-5f32)
+    assert approx_a(model.config.logit_scale, 0.0625f32, 1.0e-5f32)
+
+    let expected: [f32; 6] = [0.014471f32, -0.021187f32, -0.051243f32, -0.067753f32, -0.066352f32, -0.047409f32]
+    assert_logits_and_par(model, out.view_of(), [0u64, 3u64], expected, 1.0e-4f32)?
+}
+
+test "GGUF arch auto-detection configures gemma3, mistral, mixtral, qwen3moe, and olmo2" {
+    let arches: [str; 5] = ["gemma3", "mistral", "mixtral", "qwen3moe", "olmo2"]
+    for a in arches {
+        let out = std.bytes.Bytes.new()
+        let desc = std.bytes.Bytes.new()
+        let payload = std.bytes.Bytes.new()
+        push_gt(mut desc, mut payload, "token_embd.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 1.0).view_of())
+        push_u32_le(mut out, GGUF_MAGIC)
+        push_u32_le(mut out, 3u32)
+        push_u64_le(mut out, 1u64)
+        let kv_n: u64 = if a == "gemma3" { 9u64 } else if a == "mixtral" || a == "qwen3moe" { 9u64 } else { 7u64 }
+        push_u64_le(mut out, kv_n)
+        push_gs(mut out, "general.architecture"); push_u32_le(mut out, 8u32); push_gs(mut out, a)
+        push_gu32(mut out, "$a.embedding_length", 4u32)
+        push_gu32(mut out, "$a.feed_forward_length", 8u32)
+        push_gu32(mut out, "$a.block_count", 6u32)
+        push_gu32(mut out, "$a.attention.head_count", 2u32)
+        push_gu32(mut out, "$a.attention.head_count_kv", 1u32)
+        if a == "gemma3" {
+            push_gu32(mut out, "$a.attention.sliding_window", 1024u32)
+            push_gu32(mut out, "$a.attention.key_length", 4u32)
+            push_gu32(mut out, "$a.context_length", 8192u32)
+        } else if a == "mixtral" || a == "qwen3moe" {
+            push_gu32(mut out, "$a.expert_count", 8u32)
+            push_gu32(mut out, "$a.expert_used_count", 2u32)
+            push_gu32(mut out, "$a.expert_feed_forward_length", 8u32)
+        } else {
+            push_gu32(mut out, "$a.attention.sliding_window", 4096u32)
+        }
+        out.push_bytes(desc.view_of())
+        while (out.len() % 32u64) != 0u64 { out.push_byte(0u8) }
+        out.push_bytes(payload.view_of())
+
+        let g = GgufFile.parse(out.view_of())?
+        let cfg = ModelConfig.from_gguf(g)?
+        assert cfg.arch == a
+        if a == "gemma3" {
+            assert cfg.activation is .GeluTanh
+            assert cfg.has_qk_norm && cfg.has_post_norms && cfg.neox_rope
+            assert approx_a(cfg.embed_scale, 2.0f32, 1.0e-5f32)
+            assert cfg.swa_pattern == 6u64
+            assert approx_a(cfg.rope_theta_swa, 10_000.0f32, 1.0e-3f32)
+            assert cfg.layer_uses_swa(0u64) && cfg.layer_uses_swa(4u64) && !cfg.layer_uses_swa(5u64)
+        } else if a == "qwen3moe" {
+            assert cfg.has_qk_norm && cfg.neox_rope && cfg.n_experts == 8u64 && cfg.n_experts_used == 2u64
+        } else if a == "mixtral" {
+            assert !cfg.neox_rope && cfg.n_experts == 8u64 && cfg.n_experts_used == 2u64
+        } else if a == "olmo2" {
+            assert cfg.has_qk_norm
+        } else if a == "mistral" {
+            assert cfg.sliding_window == 4096u64 && cfg.layer_uses_swa(0u64)
+        }
+    }
+}
