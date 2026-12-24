@@ -1,3 +1,3 @@
 Workspace {
-    members: ["pkg/mcp", "pkg/mcp_stdio", "pkg/mcp_http", "examples/echo_server", "examples/blood_dev_mcp"]
+    members: ["pkg/mcp", "pkg/mcp_stdio", "pkg/mcp_http", "pkg/blood_infer", "examples/echo_server", "examples/blood_dev_mcp", "examples/infer_cli"]
 }

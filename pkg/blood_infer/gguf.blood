@@ -1,0 +1,392 @@
+/// Zero-copy GGUF v2/v3 binary format parser (`caps: []`).
+///
+/// Parses GGUF header, all metadata value types (scalars, strings, arrays including vocab/scores),
+/// alignment padding (`general.alignment`, default `32`), and tensor directory entries for
+/// `F32`, `F16`, `BF16`, `Q8_0`, and `Q4_0`.
+namespace blood_infer;
+
+pub const GGUF_MAGIC: u32 = 0x4655_4747u32 // "GGUF" little-endian
+pub const GGUF_DEFAULT_ALIGNMENT: u64 = 32u64
+
+/// Typed GGUF metadata value (supports all 13 GGML metadata type tags).
+@derive(std.Eq, std.Show)
+pub enum GgufValue {
+    UInt8 { v: u8 },
+    Int8 { v: i8 },
+    UInt16 { v: u16 },
+    Int16 { v: i16 },
+    UInt32 { v: u32 },
+    Int32 { v: i32 },
+    Float32 { v: f32 },
+    Bool { v: bool },
+    Str { v: str },
+    UInt64 { v: u64 },
+    Int64 { v: i64 },
+    Float64 { v: f64 },
+    StrArray { items: Vec<str> },
+    F32Array { items: Vec<f32> },
+    I32Array { items: Vec<i32> },
+    U32Array { items: Vec<u32> },
+    OtherArray { elem_type: u32, count: u64 },
+}
+
+@derive(std.Eq, std.Show)
+pub struct GgufKv {
+    pub key: str,
+    pub value: GgufValue,
+}
+
+/// Parsed GGUF file directory (zero-copy: tensor payloads remain inside caller's `[u8]` slice).
+@derive(std.Eq, std.Show)
+pub struct GgufFile {
+    pub version: u32,
+    pub alignment: u64,
+    pub data_start: u64,
+    pub metadata: Vec<GgufKv>,
+    pub tensors: Vec<TensorMeta>,
+}
+
+@derive(Copy)
+priv struct Cursor {
+    priv pos: u64 = 0u64,
+}
+
+priv fn need_bytes(data: [u8], pos: u64, n: u64) fails { Error } {
+    let end = std.u64.checked_add(pos, n) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("GGUF cursor overflow"),
+    }
+    if end > data.len() {
+        fail Error.out_of_bounds("unexpected EOF in GGUF header")
+    }
+}
+
+priv fn take_u8(data: [u8], mut c: Cursor) -> u8 fails { Error } {
+    need_bytes(data, c.pos, 1u64)?
+    let v = data[c.pos]
+    c.pos += 1u64
+    v
+}
+
+priv fn take_u16(data: [u8], mut c: Cursor) -> u16 fails { Error } {
+    need_bytes(data, c.pos, 2u64)?
+    let v = read_u16_le(data, c.pos)
+    c.pos += 2u64
+    v
+}
+
+priv fn take_u32(data: [u8], mut c: Cursor) -> u32 fails { Error } {
+    need_bytes(data, c.pos, 4u64)?
+    let v = read_u32_le(data, c.pos)
+    c.pos += 4u64
+    v
+}
+
+priv fn take_i32(data: [u8], mut c: Cursor) -> i32 fails { Error } {
+    need_bytes(data, c.pos, 4u64)?
+    let v = read_i32_le(data, c.pos)
+    c.pos += 4u64
+    v
+}
+
+priv fn take_u64(data: [u8], mut c: Cursor) -> u64 fails { Error } {
+    need_bytes(data, c.pos, 8u64)?
+    let v = read_u64_le(data, c.pos)
+    c.pos += 8u64
+    v
+}
+
+priv fn take_i64(data: [u8], mut c: Cursor) -> i64 fails { Error } {
+    need_bytes(data, c.pos, 8u64)?
+    let v = read_i64_le(data, c.pos)
+    c.pos += 8u64
+    v
+}
+
+priv fn take_f32(data: [u8], mut c: Cursor) -> f32 fails { Error } {
+    need_bytes(data, c.pos, 4u64)?
+    let v = read_f32_le(data, c.pos)
+    c.pos += 4u64
+    v
+}
+
+priv fn take_f64(data: [u8], mut c: Cursor) -> f64 fails { Error } {
+    need_bytes(data, c.pos, 8u64)?
+    let v = read_f64_le(data, c.pos)
+    c.pos += 8u64
+    v
+}
+
+priv fn take_str(data: [u8], mut c: Cursor) -> str fails { Error } {
+    let len = take_u64(data, mut c)?
+    need_bytes(data, c.pos, len)?
+    let slice: [u8] = data[c.pos..c.pos + len]
+    let s = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => fail Error.invalid_utf8("invalid UTF-8 string in GGUF metadata"),
+    }
+    c.pos += len
+    s
+}
+
+priv fn scalar_type_size(ty: u32) -> Option<u64> {
+    if ty == 0u32 || ty == 1u32 || ty == 7u32 { return .Some(1u64) } // U8, I8, BOOL
+    if ty == 2u32 || ty == 3u32 { return .Some(2u64) }               // U16, I16
+    if ty == 4u32 || ty == 5u32 || ty == 6u32 { return .Some(4u64) } // U32, I32, F32
+    if ty == 10u32 || ty == 11u32 || ty == 12u32 { return .Some(8u64) } // U64, I64, F64
+    .None
+}
+
+priv fn take_value(data: [u8], mut c: Cursor, ty: u32) -> GgufValue fails { Error } {
+    if ty == 0u32 { return .UInt8 { v: take_u8(data, mut c)? } }
+    if ty == 1u32 {
+        let b = take_u8(data, mut c)?
+        let s = if b >= 128u8 { (b.to_i32() - 256i32).to_i8() } else { b.to_i8() }
+        return .Int8 { v: s }
+    }
+    if ty == 2u32 { return .UInt16 { v: take_u16(data, mut c)? } }
+    if ty == 3u32 {
+        let u = take_u16(data, mut c)?.to_i32()
+        let s = if u >= 32768i32 { (u - 65536i32).to_i16() } else { u.to_i16() }
+        return .Int16 { v: s }
+    }
+    if ty == 4u32 { return .UInt32 { v: take_u32(data, mut c)? } }
+    if ty == 5u32 { return .Int32 { v: take_i32(data, mut c)? } }
+    if ty == 6u32 { return .Float32 { v: take_f32(data, mut c)? } }
+    if ty == 7u32 { return .Bool { v: take_u8(data, mut c)? != 0u8 } }
+    if ty == 8u32 { return .Str { v: take_str(data, mut c)? } }
+    if ty == 10u32 { return .UInt64 { v: take_u64(data, mut c)? } }
+    if ty == 11u32 { return .Int64 { v: take_i64(data, mut c)? } }
+    if ty == 12u32 { return .Float64 { v: take_f64(data, mut c)? } }
+    if ty == 9u32 {
+        let elem_ty = take_u32(data, mut c)?
+        let count = take_u64(data, mut c)?
+        if elem_ty == 8u32 {
+            let items: Vec<str> = Vec.with_capacity(count)
+            let i: u64 = 0u64
+            while i < count {
+                items.push(take_str(data, mut c)?)
+                i += 1u64
+            }
+            return .StrArray { items }
+        }
+        if elem_ty == 6u32 {
+            let items: Vec<f32> = Vec.with_capacity(count)
+            let i: u64 = 0u64
+            while i < count {
+                items.push(take_f32(data, mut c)?)
+                i += 1u64
+            }
+            return .F32Array { items }
+        }
+        if elem_ty == 5u32 {
+            let items: Vec<i32> = Vec.with_capacity(count)
+            let i: u64 = 0u64
+            while i < count {
+                items.push(take_i32(data, mut c)?)
+                i += 1u64
+            }
+            return .I32Array { items }
+        }
+        if elem_ty == 4u32 {
+            let items: Vec<u32> = Vec.with_capacity(count)
+            let i: u64 = 0u64
+            while i < count {
+                items.push(take_u32(data, mut c)?)
+                i += 1u64
+            }
+            return .U32Array { items }
+        }
+        if scalar_type_size(elem_ty) is .Some(sz) {
+            let skip = std.u64.checked_mul(count, sz) catch {
+                std.Overflow { .. } => fail Error.out_of_bounds("GGUF array byte size overflow"),
+            }
+            need_bytes(data, c.pos, skip)?
+            c.pos += skip
+            return .OtherArray { elem_type: elem_ty, count }
+        }
+        fail Error.invalid_format("unsupported GGUF array element type: $elem_ty")
+    }
+    fail Error.invalid_format("unsupported GGUF metadata value type: $ty")
+}
+
+priv fn ggml_type_to_dtype(ggml_ty: u32) -> DType fails { Error } {
+    if ggml_ty == 0u32 { return .F32 }
+    if ggml_ty == 1u32 { return .F16 }
+    if ggml_ty == 2u32 { return .Q4_0 }
+    if ggml_ty == 8u32 { return .Q8_0 }
+    if ggml_ty == 30u32 { return .BF16 }
+    fail Error.unsupported_dtype("unsupported GGML tensor type id: $ggml_ty")
+}
+
+priv fn align_up(pos: u64, align: u64) -> u64 {
+    if align <= 1u64 { return pos }
+    let rem = pos % align
+    if rem == 0u64 { pos } else { pos + (align - rem) }
+}
+
+/// Parses a GGUF v2 or v3 binary buffer and validates all tensor offsets against `data.len()`.
+pub fn GgufFile.parse(data: [u8]) -> GgufFile fails { Error } {
+    let c = Cursor {}
+    let magic = take_u32(data, mut c)?
+    if magic != GGUF_MAGIC {
+        fail Error.invalid_format("bad GGUF magic bytes")
+    }
+    let version = take_u32(data, mut c)?
+    if version != 2u32 && version != 3u32 {
+        fail Error.invalid_format("unsupported GGUF version: $version (expected 2 or 3)")
+    }
+    let tensor_count = take_u64(data, mut c)?
+    let kv_count = take_u64(data, mut c)?
+
+    let metadata: Vec<GgufKv> = []
+    let alignment = GGUF_DEFAULT_ALIGNMENT
+    let ki: u64 = 0u64
+    while ki < kv_count {
+        let key = take_str(data, mut c)?
+        let val_ty = take_u32(data, mut c)?
+        let val = take_value(data, mut c, val_ty)?
+        if key == "general.alignment" {
+            let a_opt: Option<u64> = match val {
+                .UInt32 { v } => .Some(v.to_u64()),
+                .UInt64 { v } => .Some(v),
+                _ => .None,
+            }
+            if a_opt is .Some(a) {
+                if a == 0u64 {
+                    fail Error.invalid_format("general.alignment must be > 0")
+                }
+                alignment = a
+            }
+        }
+        metadata.push(GgufKv { key, value: val })
+        ki += 1u64
+    }
+
+    // First read tensor descriptors with relative offsets; compute aligned `data_start` after.
+    let rel_tensors: Vec<(str, DType, Vec<u64>, u64, u64)> = []
+    let ti: u64 = 0u64
+    while ti < tensor_count {
+        let name = take_str(data, mut c)?
+        let n_dims = take_u32(data, mut c)?
+        let shape: Vec<u64> = []
+        let num_elems: u64 = 1u64
+        let di: u32 = 0u32
+        while di < n_dims {
+            let dim = take_u64(data, mut c)?
+            num_elems = std.u64.checked_mul(num_elems, dim) catch {
+                std.Overflow { .. } => fail Error.invalid_shape("GGUF tensor '$name' element count overflow"),
+            }
+            shape.push(dim)
+            di += 1u32
+        }
+        let ggml_ty = take_u32(data, mut c)?
+        let dtype = ggml_type_to_dtype(ggml_ty)?
+        let rel_off = take_u64(data, mut c)?
+        let byte_len = dtype.byte_size(num_elems)?
+        rel_tensors.push((name, dtype, shape, rel_off, byte_len))
+        ti += 1u64
+    }
+
+    let data_start = align_up(c.pos, alignment)
+    if data_start > data.len() {
+        fail Error.out_of_bounds("GGUF aligned data_start exceeds buffer length")
+    }
+
+    let tensors: Vec<TensorMeta> = []
+    for entry in rel_tensors {
+        let abs_off = std.u64.checked_add(data_start, entry.3) catch {
+            std.Overflow { .. } => fail Error.out_of_bounds("GGUF tensor offset overflow"),
+        }
+        let abs_end = std.u64.checked_add(abs_off, entry.4) catch {
+            std.Overflow { .. } => fail Error.out_of_bounds("GGUF tensor end overflow"),
+        }
+        if abs_end > data.len() {
+            fail Error.out_of_bounds("GGUF tensor '${entry.0}' extends past EOF")
+        }
+        tensors.push(TensorMeta {
+            name: entry.0.clone(),
+            dtype: entry.1,
+            shape: entry.2.clone(),
+            offset: abs_off,
+            len: entry.4,
+        })
+    }
+    GgufFile { version, alignment, data_start, metadata, tensors }
+}
+
+pub fn GgufFile.get_meta(g: GgufFile, key: str) -> Option<GgufValue> {
+    for kv in g.metadata {
+        if kv.key == key {
+            return .Some(kv.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn GgufFile.get_str(g: GgufFile, key: str) -> Option<str> {
+    match g.get_meta(key) {
+        .Some(.Str { v }) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn GgufFile.get_u64(g: GgufFile, key: str) -> Option<u64> {
+    match g.get_meta(key) {
+        .Some(.UInt64 { v }) => .Some(v),
+        .Some(.UInt32 { v }) => .Some(v.to_u64()),
+        .Some(.UInt16 { v }) => .Some(v.to_u64()),
+        .Some(.UInt8 { v }) => .Some(v.to_u64()),
+        .Some(.Int32 { v }) => if v >= 0i32 { .Some(v.to_u64()) } else { .None },
+        .Some(.Int64 { v }) => if v >= 0i64 { .Some(v.to_u64()) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn GgufFile.get_f32(g: GgufFile, key: str) -> Option<f32> {
+    match g.get_meta(key) {
+        .Some(.Float32 { v }) => .Some(v),
+        .Some(.Float64 { v }) => .Some(v.to_f32()),
+        _ => .None,
+    }
+}
+
+pub fn GgufFile.get_bool(g: GgufFile, key: str) -> Option<bool> {
+    match g.get_meta(key) {
+        .Some(.Bool { v }) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn GgufFile.get_str_array(g: GgufFile, key: str) -> Option<Vec<str>> {
+    match g.get_meta(key) {
+        .Some(.StrArray { items }) => .Some(items),
+        _ => .None,
+    }
+}
+
+pub fn GgufFile.get_f32_array(g: GgufFile, key: str) -> Option<Vec<f32>> {
+    match g.get_meta(key) {
+        .Some(.F32Array { items }) => .Some(items),
+        _ => .None,
+    }
+}
+
+pub fn GgufFile.get_i32_array(g: GgufFile, key: str) -> Option<Vec<i32>> {
+    match g.get_meta(key) {
+        .Some(.I32Array { items }) => .Some(items),
+        _ => .None,
+    }
+}
+
+pub fn GgufFile.get_tensor(g: GgufFile, name: str) -> Option<TensorMeta> {
+    for t in g.tensors {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+pub fn GgufFile.read_f32(g: GgufFile, name: str, data: [u8]) -> Vec<f32> fails { Error } {
+    let t = g.get_tensor(name) ?? fail Error.missing_tensor("missing GGUF tensor: $name")
+    decode_tensor_f32(data, t.offset, t.dtype, t.num_elems())?
+}

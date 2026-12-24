@@ -1,0 +1,151 @@
+/// Deterministic token sampler (`caps: []`): greedy argmax, temperature, top-k, top-p,
+/// and repetition penalty.
+namespace blood_infer;
+
+@derive(Copy, std.Eq, std.Show)
+pub struct SamplerConfig {
+    /// `0.0` selects deterministic greedy argmax.
+    pub temperature: f32 = 0.0f32,
+    /// `0` disables top-k filtering.
+    pub top_k: u64 = 0u64,
+    /// `1.0` disables nucleus (top-p) filtering.
+    pub top_p: f32 = 1.0f32,
+    /// `1.0` disables repetition penalty.
+    pub repetition_penalty: f32 = 1.0f32,
+    pub seed: u64 = 42u64,
+}
+
+pub fn SamplerConfig.greedy() -> SamplerConfig {
+    SamplerConfig {}
+}
+
+@derive(Copy)
+pub struct Sampler {
+    pub config: SamplerConfig,
+    priv rng_state: u64,
+}
+
+pub fn Sampler.new(config: SamplerConfig) -> Sampler {
+    let seed = if config.seed == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { config.seed }
+    Sampler { config, rng_state: seed }
+}
+
+@overflow(wrap)
+priv fn next_u64(mut s: Sampler) -> u64 {
+    let z = s.rng_state + 0x9E37_79B9_7F4A_7C15u64
+    s.rng_state = z
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31)
+}
+
+/// Returns a uniform sample in `[0.0, 1.0)`.
+priv fn next_f32_unit(mut s: Sampler) -> f32 {
+    let bits = next_u64(mut s) >> 40
+    bits.to_f32() / 16_777_216.0f32
+}
+
+/// Returns the index of the largest finite element in `logits`.
+pub fn argmax(logits: [f32]) -> u64 {
+    if logits.is_empty() {
+        return 0u64
+    }
+    let best_idx: u64 = 0u64
+    let best_val = logits[0]
+    let i: u64 = 1u64
+    while i < logits.len() {
+        if logits[i] > best_val {
+            best_val = logits[i]
+            best_idx = i
+        }
+        i += 1u64
+    }
+    best_idx
+}
+
+/// Samples the next token ID from `logits`, optionally penalizing tokens in `recent_tokens`.
+pub fn Sampler.sample(mut s: Sampler, logits: [f32], recent_tokens: [u64]) -> u64 {
+    let n = logits.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let work: Vec<f32> = Vec.with_capacity(n)
+    for v in logits {
+        work.push(v)
+    }
+
+    // Repetition penalty (HF/llama.cpp sign-aware scaling)
+    let rp = s.config.repetition_penalty
+    if rp != 1.0f32 && rp > 0.0f32 {
+        for tok in recent_tokens {
+            if tok < n {
+                let lv = work[tok]
+                work[tok] = if lv > 0.0f32 { lv / rp } else { lv * rp }
+            }
+        }
+    }
+
+    if s.config.temperature <= 0.0f32 {
+        return argmax(work.view_of())
+    }
+
+    // Temperature scaling
+    let inv_t = 1.0f32 / s.config.temperature
+    let i: u64 = 0u64
+    while i < n {
+        work[i] *= inv_t
+        i += 1u64
+    }
+
+    softmax_inplace(mut work.view_of_mut())
+
+    // Build sorted candidate list (descending probability)
+    let cands: Vec<(u64, f32)> = Vec.with_capacity(n)
+    let idx: u64 = 0u64
+    while idx < n {
+        cands.push((idx, work[idx]))
+        idx += 1u64
+    }
+    // Insertion sort is fine for small vocabs / top-k; deterministic tie-breaking by index.
+    let a: u64 = 1u64
+    while a < cands.len() {
+        let cur = cands[a]
+        let b = a
+        while b > 0u64 && cands[b - 1u64].1 < cur.1 {
+            cands[b] = cands[b - 1u64]
+            b -= 1u64
+        }
+        cands[b] = cur
+        a += 1u64
+    }
+
+    let limit = if s.config.top_k > 0u64 && s.config.top_k < cands.len() {
+        s.config.top_k
+    } else {
+        cands.len()
+    }
+
+    // Apply top-p cutoff while keeping at least 1 candidate
+    let keep: u64 = 0u64
+    let cum: f32 = 0.0f32
+    let p_cap = if s.config.top_p < 1.0f32 && s.config.top_p > 0.0f32 { s.config.top_p } else { 1.0f32 }
+    while keep < limit {
+        cum += cands[keep].1
+        keep += 1u64
+        if cum >= p_cap {
+            break
+        }
+    }
+
+    let r = next_f32_unit(mut s) * cum
+    let acc: f32 = 0.0f32
+    let k: u64 = 0u64
+    while k < keep {
+        acc += cands[k].1
+        if r <= acc {
+            return cands[k].0
+        }
+        k += 1u64
+    }
+    cands[keep - 1u64].0
+}

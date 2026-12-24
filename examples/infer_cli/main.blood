@@ -1,0 +1,213 @@
+/// Pure-Blood CLI runner for GGUF v2/v3 LLMs powered by `pkg/blood_infer`.
+///
+/// Uses `std.tasks.PoolTasks` for multi-core row-parallel matvec by default (pass
+/// `--single-thread` to benchmark 1-core vs multi-core throughput), streams decoded tokens
+/// to stdout, and prints load/prefill/decode timings to stderr.
+namespace infer_cli;
+
+priv struct CliArgs {
+    priv model_path: str = "",
+    priv prompt: str = "Once upon a time, there was a",
+    priv max_tokens: u64 = 64u64,
+    priv max_seq: u64 = 512u64,
+    priv temperature: f32 = 0.0f32,
+    priv top_k: u64 = 0u64,
+    priv top_p: f32 = 1.0f32,
+    priv rep_penalty: f32 = 1.1f32,
+    priv seed: u64 = 42u64,
+    priv single_thread: bool = false,
+}
+
+priv fn parse_args() -> CliArgs needs { std.sys.Env } fails { blood_infer.Error } {
+    let args = CliArgs {}
+    let i: u64 = 0u64
+    loop {
+        let a_opt = std.sys.Env.arg(i)
+        let a = match a_opt {
+            .Some(s) => s,
+            .None => break,
+        }
+        if a == "--model" {
+            let v = std.sys.Env.arg(i + 1u64) ?? fail blood_infer.Error.invalid_config("missing value for --model")
+            args.model_path = v
+            i += 2u64
+            continue
+        }
+        if a == "--prompt" {
+            let v = std.sys.Env.arg(i + 1u64) ?? fail blood_infer.Error.invalid_config("missing value for --prompt")
+            args.prompt = v
+            i += 2u64
+            continue
+        }
+        if a == "--max-tokens" {
+            let v = std.sys.Env.arg(i + 1u64) ?? fail blood_infer.Error.invalid_config("missing value for --max-tokens")
+            args.max_tokens = std.num.parse_u64(v) catch {
+                std.Overflow { .. } => fail blood_infer.Error.invalid_config("invalid --max-tokens"),
+                std.Malformed { .. } => fail blood_infer.Error.invalid_config("invalid --max-tokens"),
+            }
+            i += 2u64
+            continue
+        }
+        if a == "--max-seq" {
+            let v = std.sys.Env.arg(i + 1u64) ?? fail blood_infer.Error.invalid_config("missing value for --max-seq")
+            args.max_seq = std.num.parse_u64(v) catch {
+                std.Overflow { .. } => fail blood_infer.Error.invalid_config("invalid --max-seq"),
+                std.Malformed { .. } => fail blood_infer.Error.invalid_config("invalid --max-seq"),
+            }
+            i += 2u64
+            continue
+        }
+        if a == "--temp" {
+            let v = std.sys.Env.arg(i + 1u64) ?? fail blood_infer.Error.invalid_config("missing value for --temp")
+            args.temperature = (std.num.parse_f64(v) catch {
+                std.Malformed { .. } => fail blood_infer.Error.invalid_config("invalid --temp"),
+            }).to_f32()
+            i += 2u64
+            continue
+        }
+        if a == "--top-k" {
+            let v = std.sys.Env.arg(i + 1u64) ?? fail blood_infer.Error.invalid_config("missing value for --top-k")
+            args.top_k = std.num.parse_u64(v) catch {
+                std.Overflow { .. } => fail blood_infer.Error.invalid_config("invalid --top-k"),
+                std.Malformed { .. } => fail blood_infer.Error.invalid_config("invalid --top-k"),
+            }
+            i += 2u64
+            continue
+        }
+        if a == "--top-p" {
+            let v = std.sys.Env.arg(i + 1u64) ?? fail blood_infer.Error.invalid_config("missing value for --top-p")
+            args.top_p = (std.num.parse_f64(v) catch {
+                std.Malformed { .. } => fail blood_infer.Error.invalid_config("invalid --top-p"),
+            }).to_f32()
+            i += 2u64
+            continue
+        }
+        if a == "--rep-penalty" {
+            let v = std.sys.Env.arg(i + 1u64) ?? fail blood_infer.Error.invalid_config("missing value for --rep-penalty")
+            args.rep_penalty = (std.num.parse_f64(v) catch {
+                std.Malformed { .. } => fail blood_infer.Error.invalid_config("invalid --rep-penalty"),
+            }).to_f32()
+            i += 2u64
+            continue
+        }
+        if a == "--seed" {
+            let v = std.sys.Env.arg(i + 1u64) ?? fail blood_infer.Error.invalid_config("missing value for --seed")
+            args.seed = std.num.parse_u64(v) catch {
+                std.Overflow { .. } => fail blood_infer.Error.invalid_config("invalid --seed"),
+                std.Malformed { .. } => fail blood_infer.Error.invalid_config("invalid --seed"),
+            }
+            i += 2u64
+            continue
+        }
+        if a == "--single-thread" {
+            args.single_thread = true
+            i += 1u64
+            continue
+        }
+        fail blood_infer.Error.invalid_config("unknown argument: $a")
+    }
+    if args.model_path.is_empty() {
+        fail blood_infer.Error.invalid_config("usage: infer_cli --model <path.gguf> [--prompt <text>] [--max-tokens N] [--max-seq N] [--temp F] [--top-k N] [--top-p F] [--rep-penalty F] [--seed N] [--single-thread]")
+    }
+    args
+}
+
+priv fn step_model(
+    m: blood_infer.Model,
+    weights: [u8],
+    mut kv: blood_infer.KvCache,
+    mut sc: blood_infer.Scratch,
+    token_id: u64,
+    pos: u64,
+    single_thread: bool,
+) needs { std.tasks.Tasks } fails { blood_infer.Error } {
+    if single_thread {
+        m.forward_token(weights, mut kv, mut sc, token_id, pos)?
+    } else {
+        m.forward_token_par(weights, mut kv, mut sc, token_id, pos)?
+    }
+}
+
+priv fn run(args: CliArgs) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { blood_infer.Error, std.sys.IoError } {
+    let t0 = std.sys.Clock.now()
+    let raw = std.sys.Fs.read(args.model_path)?
+    let t_read = std.sys.Clock.now()
+    let g = blood_infer.GgufFile.parse(raw.view_of())?
+    let tok = blood_infer.Tokenizer.from_gguf(g)?
+    let loaded = blood_infer.Model.from_gguf(g, raw.view_of())?
+    let t_parse = std.sys.Clock.now()
+
+    let eff_seq = if args.max_seq < loaded.config.max_seq_len { args.max_seq } else { loaded.config.max_seq_len }
+    let cfg = blood_infer.ModelConfig { max_seq_len: eff_seq, ..loaded.config.clone() }
+    let model = blood_infer.Model { config: cfg.clone(), ..loaded }
+    let kv = blood_infer.KvCache.new(cfg.clone())
+    let sc = blood_infer.Scratch.new(cfg)
+
+    let mode = if args.single_thread { "seq" } else { "par" }
+    let read_ms = (t_read - t0).to_f64() / 1_000_000.0
+    let parse_ms = (t_parse - t_read).to_f64() / 1_000_000.0
+    std.sys.Stdio.eprintln(
+        "Loaded ${raw.len() / 1_000_000u64} MB | read=${read_ms}ms | parse=${parse_ms}ms | L=${model.config.n_layers} H=${model.config.hidden_dim} V=${model.config.vocab_size} neox=${model.config.neox_rope} | mode=$mode",
+    )
+
+    let prompt_ids = tok.encode(args.prompt)
+    if prompt_ids.is_empty() {
+        fail blood_infer.Error.invalid_config("prompt encoded to 0 tokens")
+    }
+    let tp0 = std.sys.Clock.now()
+    let pos: u64 = 0u64
+    for tid in prompt_ids {
+        if pos >= model.config.max_seq_len { break }
+        step_model(model, raw.view_of(), mut kv, mut sc, tid, pos, args.single_thread)?
+        pos += 1u64
+    }
+    let tp1 = std.sys.Clock.now()
+    let prefill_ms = (tp1 - tp0).to_f64() / 1_000_000.0
+
+    let sampler = blood_infer.Sampler.new(blood_infer.SamplerConfig {
+        temperature: args.temperature,
+        top_k: args.top_k,
+        top_p: args.top_p,
+        repetition_penalty: args.rep_penalty,
+        seed: args.seed,
+    })
+    let history: Vec<u64> = []
+    for tid in prompt_ids { history.push(tid) }
+
+    let _ = std.sys.Stdio.write_out(args.prompt)?
+    let gen_count: u64 = 0u64
+    let td0 = std.sys.Clock.now()
+    let step: u64 = 0u64
+    while step < args.max_tokens && pos < model.config.max_seq_len {
+        let next = sampler.sample(sc.logits.view_of(), history.view_of())
+        if tok.eos_id is .Some(eid) {
+            if next == eid { break }
+        }
+        gen_count += 1u64
+        history.push(next)
+        let _ = std.sys.Stdio.write_out(tok.decode([next]))?
+        if step + 1u64 < args.max_tokens && pos + 1u64 < model.config.max_seq_len {
+            step_model(model, raw.view_of(), mut kv, mut sc, next, pos, args.single_thread)?
+        }
+        pos += 1u64
+        step += 1u64
+    }
+    let td1 = std.sys.Clock.now()
+    let _ = std.sys.Stdio.write_out("\n")?
+    let dec_s = (td1 - td0).to_f64() / 1_000_000_000.0
+    let tok_s = if dec_s > 0.0 { gen_count.to_f64() / dec_s } else { 0.0 }
+    std.sys.Stdio.eprintln("Prefill: ${prompt_ids.len()} tok in ${prefill_ms}ms | Decode: $gen_count tok in ${dec_s * 1000.0}ms ($tok_s tok/s)")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        try {
+            let args = parse_args()?
+            run(args)?
+            0u8
+        } catch {
+            blood_infer.Error { message, .. } => { std.sys.Stdio.eprintln("error: $message"); 1u8 },
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error: $path"); 2u8 },
+        }
+    }
+}

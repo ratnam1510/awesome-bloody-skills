@@ -1,0 +1,628 @@
+/// Unified zero-copy Llama / Qwen2 / Mistral Transformer inference runtime (`caps: []`).
+///
+/// Loads weights from either **SafeTensors** (`F32`, `F16`, `BF16`) or **GGUF v2/v3**
+/// (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`) into a single `WeightRef` table without copying
+/// matrix payloads. Reusable `KvCache` and `Scratch` buffers achieve zero heap allocations
+/// per generated token during decode.
+namespace blood_infer;
+
+/// Architectural hyperparameters for a decoder-only Llama/Qwen2/Mistral transformer.
+@derive(std.Eq, std.Show)
+pub struct ModelConfig {
+    pub vocab_size: u64,
+    pub hidden_dim: u64,
+    pub intermediate_dim: u64,
+    pub n_layers: u64,
+    pub n_heads: u64,
+    pub n_kv_heads: u64,
+    pub max_seq_len: u64,
+    pub rms_norm_eps: f32 = 1.0e-5f32,
+    pub rope_theta: f32 = 10_000.0f32,
+    /// `true` for HuggingFace split-half RoPE (Llama/Qwen2/NeoX); `false` for interleaved pairs.
+    pub neox_rope: bool = true,
+    pub tie_embeddings: bool = false,
+}
+
+pub fn ModelConfig.head_dim(c: ModelConfig) -> u64 {
+    c.hidden_dim / c.n_heads
+}
+
+pub fn ModelConfig.kv_dim(c: ModelConfig) -> u64 {
+    c.n_kv_heads * c.head_dim()
+}
+
+pub fn ModelConfig.validate(c: ModelConfig) fails { Error } {
+    if c.vocab_size == 0u64 || c.hidden_dim == 0u64 || c.intermediate_dim == 0u64 {
+        fail Error.invalid_config("model dimensions must be > 0")
+    }
+    if c.n_layers == 0u64 || c.n_heads == 0u64 || c.n_kv_heads == 0u64 || c.max_seq_len == 0u64 {
+        fail Error.invalid_config("layer/head/seq counts must be > 0")
+    }
+    if (c.hidden_dim % c.n_heads) != 0u64 {
+        fail Error.invalid_config("hidden_dim must be divisible by n_heads")
+    }
+    if (c.n_heads % c.n_kv_heads) != 0u64 {
+        fail Error.invalid_config("n_heads must be divisible by n_kv_heads (GQA)")
+    }
+    if (c.head_dim() % 2u64) != 0u64 {
+        fail Error.invalid_config("head_dim must be even for RoPE")
+    }
+}
+
+/// Zero-copy pointer into caller-owned model bytes (e.g. `mmap_ro` or buffer).
+@derive(Copy, std.Eq, std.Show)
+pub struct WeightRef {
+    pub offset: u64,
+    pub len: u64,
+    pub dtype: DType,
+    pub rows: u64,
+    pub cols: u64,
+}
+
+/// Pre-decoded norm & optional QKV bias vectors for one transformer layer.
+pub struct LayerWeights {
+    pub attn_norm: Vec<f32>,
+    pub wq: WeightRef,
+    pub wk: WeightRef,
+    pub wv: WeightRef,
+    pub wo: WeightRef,
+    pub bq: Option<Vec<f32>> = .None,
+    pub bk: Option<Vec<f32>> = .None,
+    pub bv: Option<Vec<f32>> = .None,
+    pub ffn_norm: Vec<f32>,
+    pub w_gate: WeightRef,
+    pub w_up: WeightRef,
+    pub w_down: WeightRef,
+}
+
+/// Loaded transformer model (weights remain zero-copy in caller's `[u8]` slice).
+pub struct Model {
+    pub config: ModelConfig,
+    pub tok_embeddings: WeightRef,
+    pub layers: Vec<LayerWeights>,
+    pub final_norm: Vec<f32>,
+    pub lm_head: WeightRef,
+}
+
+/// Flat preallocated KV cache across all layers and positions up to `max_seq_len`.
+pub struct KvCache {
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub max_seq_len: u64,
+    pub kv_dim: u64,
+}
+
+priv fn zeros(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        v.push(0.0f32)
+        i += 1u64
+    }
+    v
+}
+
+pub fn KvCache.new(c: ModelConfig) -> KvCache {
+    let total = c.n_layers * c.max_seq_len * c.kv_dim()
+    KvCache {
+        k: zeros(total),
+        v: zeros(total),
+        max_seq_len: c.max_seq_len,
+        kv_dim: c.kv_dim(),
+    }
+}
+
+pub fn KvCache.clear(mut kv: KvCache) {
+    let i: u64 = 0u64
+    while i < kv.k.len() {
+        kv.k[i] = 0.0f32
+        kv.v[i] = 0.0f32
+        i += 1u64
+    }
+}
+
+/// Reusable activation scratch buffers (zero heap allocations per decode token).
+pub struct Scratch {
+    pub x: Vec<f32>,
+    pub xb: Vec<f32>,
+    pub xb2: Vec<f32>,
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    pub att: Vec<f32>,
+    pub hb: Vec<f32>,
+    pub hb2: Vec<f32>,
+    pub logits: Vec<f32>,
+}
+
+pub fn Scratch.new(c: ModelConfig) -> Scratch {
+    Scratch {
+        x: zeros(c.hidden_dim),
+        xb: zeros(c.hidden_dim),
+        xb2: zeros(c.hidden_dim),
+        q: zeros(c.hidden_dim),
+        k: zeros(c.kv_dim()),
+        v: zeros(c.kv_dim()),
+        att: zeros(c.n_heads * c.max_seq_len),
+        hb: zeros(c.intermediate_dim),
+        hb2: zeros(c.intermediate_dim),
+        logits: zeros(c.vocab_size),
+    }
+}
+
+priv fn meta_to_ref(t: TensorMeta, rows: u64, cols: u64) -> WeightRef fails { Error } {
+    if !t.dtype.is_supported_weight() {
+        fail Error.unsupported_dtype("tensor '${t.name}' has unsupported weight dtype ${t.dtype.name()}")
+    }
+    let expected = t.dtype.byte_size(rows * cols)?
+    if t.len != expected {
+        fail Error.invalid_shape("tensor '${t.name}' size ${t.len} != expected $expected for (${rows}x${cols})")
+    }
+    WeightRef { offset: t.offset, len: t.len, dtype: t.dtype, rows, cols }
+}
+
+priv fn opt_st_bias(st: SafeTensors, name: str, data: [u8], expected_len: u64) -> Option<Vec<f32>> fails { Error } {
+    match st.get(name) {
+        .Some(t) => {
+            if t.num_elems() != expected_len {
+                fail Error.invalid_shape("bias '$name' length mismatch")
+            }
+            .Some(decode_tensor_f32(data, t.offset, t.dtype, expected_len)?)
+        }
+        .None => .None,
+    }
+}
+
+priv fn opt_gguf_bias(g: GgufFile, name: str, data: [u8], expected_len: u64) -> Option<Vec<f32>> fails { Error } {
+    match g.get_tensor(name) {
+        .Some(t) => {
+            if t.num_elems() != expected_len {
+                fail Error.invalid_shape("bias '$name' length mismatch")
+            }
+            .Some(decode_tensor_f32(data, t.offset, t.dtype, expected_len)?)
+        }
+        .None => .None,
+    }
+}
+
+/// Builds a `Model` from a parsed HuggingFace SafeTensors Llama/Qwen2 checkpoint.
+pub fn Model.from_safetensors(
+    st: SafeTensors,
+    config: ModelConfig,
+    data: [u8],
+) -> Model fails { Error } {
+    config.validate()?
+    let h = config.hidden_dim
+    let inter = config.intermediate_dim
+    let kv_dim = config.kv_dim()
+
+    let emb_meta = st.get("model.embed_tokens.weight")
+        ?? fail Error.missing_tensor("missing model.embed_tokens.weight")
+    let tok_embeddings = meta_to_ref(emb_meta, config.vocab_size, h)?
+
+    let layers: Vec<LayerWeights> = []
+    let l: u64 = 0u64
+    while l < config.n_layers {
+        let p = "model.layers.$l"
+        let attn_norm = st.read_f32("$p.input_layernorm.weight", data)?
+        let ffn_norm = st.read_f32("$p.post_attention_layernorm.weight", data)?
+        let wq = meta_to_ref(st.get("$p.self_attn.q_proj.weight") ?? fail Error.missing_tensor("missing $p.self_attn.q_proj.weight"), h, h)?
+        let wk = meta_to_ref(st.get("$p.self_attn.k_proj.weight") ?? fail Error.missing_tensor("missing $p.self_attn.k_proj.weight"), kv_dim, h)?
+        let wv = meta_to_ref(st.get("$p.self_attn.v_proj.weight") ?? fail Error.missing_tensor("missing $p.self_attn.v_proj.weight"), kv_dim, h)?
+        let wo = meta_to_ref(st.get("$p.self_attn.o_proj.weight") ?? fail Error.missing_tensor("missing $p.self_attn.o_proj.weight"), h, h)?
+        let bq = opt_st_bias(st, "$p.self_attn.q_proj.bias", data, h)?
+        let bk = opt_st_bias(st, "$p.self_attn.k_proj.bias", data, kv_dim)?
+        let bv = opt_st_bias(st, "$p.self_attn.v_proj.bias", data, kv_dim)?
+        let w_gate = meta_to_ref(st.get("$p.mlp.gate_proj.weight") ?? fail Error.missing_tensor("missing $p.mlp.gate_proj.weight"), inter, h)?
+        let w_up = meta_to_ref(st.get("$p.mlp.up_proj.weight") ?? fail Error.missing_tensor("missing $p.mlp.up_proj.weight"), inter, h)?
+        let w_down = meta_to_ref(st.get("$p.mlp.down_proj.weight") ?? fail Error.missing_tensor("missing $p.mlp.down_proj.weight"), h, inter)?
+        layers.push(LayerWeights { attn_norm, wq, wk, wv, wo, bq, bk, bv, ffn_norm, w_gate, w_up, w_down })
+        l += 1u64
+    }
+
+    let final_norm = st.read_f32("model.norm.weight", data)?
+    let lm_head = match st.get("lm_head.weight") {
+        .Some(t) => meta_to_ref(t, config.vocab_size, h)?,
+        .None => if config.tie_embeddings { tok_embeddings } else { fail Error.missing_tensor("missing lm_head.weight") },
+    }
+    Model { config: config.clone(), tok_embeddings, layers, final_norm, lm_head }
+}
+
+/// Extracts `ModelConfig` from GGUF metadata (`llama.*`, `qwen2.*`, or `mistral.*`).
+pub fn ModelConfig.from_gguf(g: GgufFile) -> ModelConfig fails { Error } {
+    let arch = g.get_str("general.architecture") ?? "llama"
+    let emb_t = g.get_tensor("token_embd.weight")
+        ?? fail Error.missing_tensor("missing token_embd.weight")
+    // GGUF stores dims reversed from row-major: dims = [cols, rows]
+    let vocab_size = if emb_t.shape.len() >= 2u64 { emb_t.shape[1] } else { 0u64 }
+    let hidden_dim = g.get_u64("$arch.embedding_length")
+        ?? (if emb_t.shape.len() >= 1u64 { emb_t.shape[0] } else { 0u64 })
+    let intermediate_dim = g.get_u64("$arch.feed_forward_length")
+        ?? fail Error.invalid_config("missing $arch.feed_forward_length")
+    let n_layers = g.get_u64("$arch.block_count")
+        ?? fail Error.invalid_config("missing $arch.block_count")
+    let n_heads = g.get_u64("$arch.attention.head_count")
+        ?? fail Error.invalid_config("missing $arch.attention.head_count")
+    let n_kv_heads = g.get_u64("$arch.attention.head_count_kv") ?? n_heads
+    let max_seq_len = g.get_u64("$arch.context_length") ?? 2048u64
+    let rms_norm_eps = g.get_f32("$arch.attention.layer_norm_rms_epsilon") ?? 1.0e-5f32
+    let rope_theta = g.get_f32("$arch.rope.freq_base") ?? 10_000.0f32
+    let neox_rope = arch == "qwen2" || arch == "neox"
+    let tie_embeddings = g.get_tensor("output.weight") is .None
+    let cfg = ModelConfig {
+        vocab_size,
+        hidden_dim,
+        intermediate_dim,
+        n_layers,
+        n_heads,
+        n_kv_heads,
+        max_seq_len,
+        rms_norm_eps,
+        rope_theta,
+        neox_rope,
+        tie_embeddings,
+    }
+    cfg.validate()?
+    cfg
+}
+
+/// Builds a `Model` from a parsed GGUF v2/v3 file using metadata-derived `ModelConfig`.
+pub fn Model.from_gguf(g: GgufFile, data: [u8]) -> Model fails { Error } {
+    let config = ModelConfig.from_gguf(g)?
+    Model.from_gguf_with_config(g, config, data)?
+}
+
+/// Builds a `Model` from a parsed GGUF v2/v3 file with an explicit `ModelConfig`.
+pub fn Model.from_gguf_with_config(
+    g: GgufFile,
+    config: ModelConfig,
+    data: [u8],
+) -> Model fails { Error } {
+    config.validate()?
+    let h = config.hidden_dim
+    let inter = config.intermediate_dim
+    let kv_dim = config.kv_dim()
+
+    let tok_embeddings = meta_to_ref(
+        g.get_tensor("token_embd.weight") ?? fail Error.missing_tensor("missing token_embd.weight"),
+        config.vocab_size,
+        h,
+    )?
+
+    let layers: Vec<LayerWeights> = []
+    let l: u64 = 0u64
+    while l < config.n_layers {
+        let p = "blk.$l"
+        let attn_norm = g.read_f32("$p.attn_norm.weight", data)?
+        let ffn_norm = g.read_f32("$p.ffn_norm.weight", data)?
+        let wq = meta_to_ref(g.get_tensor("$p.attn_q.weight") ?? fail Error.missing_tensor("missing $p.attn_q.weight"), h, h)?
+        let wk = meta_to_ref(g.get_tensor("$p.attn_k.weight") ?? fail Error.missing_tensor("missing $p.attn_k.weight"), kv_dim, h)?
+        let wv = meta_to_ref(g.get_tensor("$p.attn_v.weight") ?? fail Error.missing_tensor("missing $p.attn_v.weight"), kv_dim, h)?
+        let wo = meta_to_ref(g.get_tensor("$p.attn_output.weight") ?? fail Error.missing_tensor("missing $p.attn_output.weight"), h, h)?
+        let bq = opt_gguf_bias(g, "$p.attn_q.bias", data, h)?
+        let bk = opt_gguf_bias(g, "$p.attn_k.bias", data, kv_dim)?
+        let bv = opt_gguf_bias(g, "$p.attn_v.bias", data, kv_dim)?
+        let w_gate = meta_to_ref(g.get_tensor("$p.ffn_gate.weight") ?? fail Error.missing_tensor("missing $p.ffn_gate.weight"), inter, h)?
+        let w_up = meta_to_ref(g.get_tensor("$p.ffn_up.weight") ?? fail Error.missing_tensor("missing $p.ffn_up.weight"), inter, h)?
+        let w_down = meta_to_ref(g.get_tensor("$p.ffn_down.weight") ?? fail Error.missing_tensor("missing $p.ffn_down.weight"), h, inter)?
+        layers.push(LayerWeights { attn_norm, wq, wk, wv, wo, bq, bk, bv, ffn_norm, w_gate, w_up, w_down })
+        l += 1u64
+    }
+
+    let final_norm = g.read_f32("output_norm.weight", data)?
+    let lm_head = match g.get_tensor("output.weight") {
+        .Some(t) => meta_to_ref(t, config.vocab_size, h)?,
+        .None => tok_embeddings,
+    }
+    Model { config: config.clone(), tok_embeddings, layers, final_norm, lm_head }
+}
+
+/// Executes one autoregressive forward step for `token_id` at position `pos`.
+///
+/// Updates `kv` in place and writes final vocabulary logits into `scratch.logits`.
+pub fn Model.forward_token(
+    m: Model,
+    weights: [u8],
+    mut kv: KvCache,
+    mut sc: Scratch,
+    token_id: u64,
+    pos: u64,
+) fails { Error } {
+    let cfg = m.config
+    if token_id >= cfg.vocab_size {
+        fail Error.out_of_bounds("token_id $token_id >= vocab_size ${cfg.vocab_size}")
+    }
+    if pos >= cfg.max_seq_len {
+        fail Error.out_of_bounds("pos $pos >= max_seq_len ${cfg.max_seq_len}")
+    }
+    let h_dim = cfg.hidden_dim
+    let kv_dim = cfg.kv_dim()
+    let head_dim = cfg.head_dim()
+    let kv_mul = cfg.n_heads / cfg.n_kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+
+    // 1. Embedding lookup
+    load_row_f32(mut sc.x.view_of_mut(), weights, m.tok_embeddings.offset, m.tok_embeddings.dtype, token_id, h_dim)?
+
+    // 2. Transformer layers
+    let l: u64 = 0u64
+    while l < cfg.n_layers {
+        let lw = m.layers[l]
+        let layer_kv_off = l * cfg.max_seq_len * kv_dim
+
+        // Attention RMSNorm
+        rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), lw.attn_norm.view_of(), cfg.rms_norm_eps)
+
+        // Q, K, V projections (+ optional bias)
+        matvec_weight(mut sc.q.view_of_mut(), weights, lw.wq.offset, lw.wq.dtype, h_dim, h_dim, sc.xb.view_of())?
+        matvec_weight(mut sc.k.view_of_mut(), weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of())?
+        matvec_weight(mut sc.v.view_of_mut(), weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of())?
+        if lw.bq is .Some(bq) { add_inplace(mut sc.q.view_of_mut(), bq.view_of()) }
+        if lw.bk is .Some(bk) { add_inplace(mut sc.k.view_of_mut(), bk.view_of()) }
+        if lw.bv is .Some(bv) { add_inplace(mut sc.v.view_of_mut(), bv.view_of()) }
+
+        // RoPE
+        apply_rope(
+            mut sc.q.view_of_mut(),
+            mut sc.k.view_of_mut(),
+            pos,
+            head_dim,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.rope_theta,
+            cfg.neox_rope,
+        )
+
+        // Store K, V in flat KV cache
+        let cache_pos_off = layer_kv_off + pos * kv_dim
+        let ci: u64 = 0u64
+        while ci < kv_dim {
+            kv.k[cache_pos_off + ci] = sc.k[ci]
+            kv.v[cache_pos_off + ci] = sc.v[ci]
+            ci += 1u64
+        }
+
+        // Causal GQA attention
+        let hd: u64 = 0u64
+        while hd < cfg.n_heads {
+            let q_off = hd * head_dim
+            let kv_head = hd / kv_mul
+            let kvh_off = kv_head * head_dim
+            let att_off = hd * cfg.max_seq_len
+
+            let t: u64 = 0u64
+            while t <= pos {
+                let k_off = layer_kv_off + t * kv_dim + kvh_off
+                let score = dot_f32(sc.q.view_of()[q_off..q_off + head_dim], kv.k.view_of()[k_off..k_off + head_dim])
+                sc.att[att_off + t] = score * scale
+                t += 1u64
+            }
+
+            softmax_range(mut sc.att, att_off, pos + 1u64)
+
+            let d: u64 = 0u64
+            while d < head_dim {
+                sc.xb[q_off + d] = 0.0f32
+                d += 1u64
+            }
+            let tv: u64 = 0u64
+            while tv <= pos {
+                let a = sc.att[att_off + tv]
+                let v_off = layer_kv_off + tv * kv_dim + kvh_off
+                let dv: u64 = 0u64
+                while dv < head_dim {
+                    sc.xb[q_off + dv] += a * kv.v[v_off + dv]
+                    dv += 1u64
+                }
+                tv += 1u64
+            }
+            hd += 1u64
+        }
+
+        // Output projection + residual
+        matvec_weight(mut sc.xb2.view_of_mut(), weights, lw.wo.offset, lw.wo.dtype, h_dim, h_dim, sc.xb.view_of())?
+        add_inplace(mut sc.x.view_of_mut(), sc.xb2.view_of())
+
+        // FFN RMSNorm + SwiGLU MLP + residual
+        rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), lw.ffn_norm.view_of(), cfg.rms_norm_eps)
+        matvec_weight(mut sc.hb.view_of_mut(), weights, lw.w_gate.offset, lw.w_gate.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
+        matvec_weight(mut sc.hb2.view_of_mut(), weights, lw.w_up.offset, lw.w_up.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
+        swiglu_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of())
+        matvec_weight(mut sc.xb.view_of_mut(), weights, lw.w_down.offset, lw.w_down.dtype, h_dim, cfg.intermediate_dim, sc.hb.view_of())?
+        add_inplace(mut sc.x.view_of_mut(), sc.xb.view_of())
+
+        l += 1u64
+    }
+
+    // 3. Final RMSNorm + LM head projection
+    rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), m.final_norm.view_of(), cfg.rms_norm_eps)
+    matvec_weight(mut sc.logits.view_of_mut(), weights, m.lm_head.offset, m.lm_head.dtype, cfg.vocab_size, h_dim, sc.xb.view_of())?
+}
+
+/// Multi-core autoregressive forward step for `token_id` at position `pos`.
+///
+/// Identical numerical semantics to `forward_token`, parallelizing every matrix-vector
+/// projection across `std.tasks.Tasks` workers.
+pub fn Model.forward_token_par(
+    m: Model,
+    weights: [u8],
+    mut kv: KvCache,
+    mut sc: Scratch,
+    token_id: u64,
+    pos: u64,
+) needs { std.tasks.Tasks } fails { Error } {
+    let cfg = m.config
+    if token_id >= cfg.vocab_size {
+        fail Error.out_of_bounds("token_id $token_id >= vocab_size ${cfg.vocab_size}")
+    }
+    if pos >= cfg.max_seq_len {
+        fail Error.out_of_bounds("pos $pos >= max_seq_len ${cfg.max_seq_len}")
+    }
+    let h_dim = cfg.hidden_dim
+    let kv_dim = cfg.kv_dim()
+    let head_dim = cfg.head_dim()
+    let kv_mul = cfg.n_heads / cfg.n_kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+
+    // Precompute RoPE sin/cos once for this token position (reused across all layers).
+    let half = head_dim / 2u64
+    let pos_f = pos.to_f32()
+    let sin_buf: Vec<f32> = Vec.with_capacity(half)
+    let cos_buf: Vec<f32> = Vec.with_capacity(half)
+    let rj: u64 = 0u64
+    while rj < half {
+        let exponent = (2u64 * rj).to_f32() / head_dim.to_f32()
+        let angle = pos_f / std.f32.pow(cfg.rope_theta, exponent)
+        let sc_pair = std.f32.sin_cos(angle)
+        sin_buf.push(sc_pair.0)
+        cos_buf.push(sc_pair.1)
+        rj += 1u64
+    }
+
+    load_row_f32(mut sc.x.view_of_mut(), weights, m.tok_embeddings.offset, m.tok_embeddings.dtype, token_id, h_dim)?
+
+    let l: u64 = 0u64
+    while l < cfg.n_layers {
+        let lw = m.layers[l]
+        let layer_kv_off = l * cfg.max_seq_len * kv_dim
+
+        rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), lw.attn_norm.view_of(), cfg.rms_norm_eps)
+
+        matvec_weight_par(mut sc.q.view_of_mut(), weights, lw.wq.offset, lw.wq.dtype, h_dim, h_dim, sc.xb.view_of())?
+        matvec_weight_par(mut sc.k.view_of_mut(), weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of())?
+        matvec_weight_par(mut sc.v.view_of_mut(), weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of())?
+        if lw.bq is .Some(bq) { add_inplace(mut sc.q.view_of_mut(), bq.view_of()) }
+        if lw.bk is .Some(bk) { add_inplace(mut sc.k.view_of_mut(), bk.view_of()) }
+        if lw.bv is .Some(bv) { add_inplace(mut sc.v.view_of_mut(), bv.view_of()) }
+
+        // Apply precomputed RoPE
+        let j: u64 = 0u64
+        while j < half {
+            let sin_v = sin_buf[j]
+            let cos_v = cos_buf[j]
+            let i0 = if cfg.neox_rope { j } else { j * 2u64 }
+            let i1 = if cfg.neox_rope { j + half } else { j * 2u64 + 1u64 }
+            let h: u64 = 0u64
+            while h < cfg.n_heads {
+                let base = h * head_dim
+                let v0 = sc.q[base + i0]
+                let v1 = sc.q[base + i1]
+                sc.q[base + i0] = v0 * cos_v - v1 * sin_v
+                sc.q[base + i1] = v0 * sin_v + v1 * cos_v
+                h += 1u64
+            }
+            let kh: u64 = 0u64
+            while kh < cfg.n_kv_heads {
+                let base = kh * head_dim
+                let v0 = sc.k[base + i0]
+                let v1 = sc.k[base + i1]
+                sc.k[base + i0] = v0 * cos_v - v1 * sin_v
+                sc.k[base + i1] = v0 * sin_v + v1 * cos_v
+                kh += 1u64
+            }
+            j += 1u64
+        }
+
+        let cache_pos_off = layer_kv_off + pos * kv_dim
+        let ci: u64 = 0u64
+        while ci < kv_dim {
+            kv.k[cache_pos_off + ci] = sc.k[ci]
+            kv.v[cache_pos_off + ci] = sc.v[ci]
+            ci += 1u64
+        }
+
+        let hd: u64 = 0u64
+        while hd < cfg.n_heads {
+            let q_off = hd * head_dim
+            let kv_head = hd / kv_mul
+            let kvh_off = kv_head * head_dim
+            let att_off = hd * cfg.max_seq_len
+
+            let t: u64 = 0u64
+            while t <= pos {
+                let k_off = layer_kv_off + t * kv_dim + kvh_off
+                let score = dot_f32(sc.q.view_of()[q_off..q_off + head_dim], kv.k.view_of()[k_off..k_off + head_dim])
+                sc.att[att_off + t] = score * scale
+                t += 1u64
+            }
+
+            softmax_range(mut sc.att, att_off, pos + 1u64)
+
+            let d: u64 = 0u64
+            while d < head_dim {
+                sc.xb[q_off + d] = 0.0f32
+                d += 1u64
+            }
+            let tv: u64 = 0u64
+            while tv <= pos {
+                let a = sc.att[att_off + tv]
+                let v_off = layer_kv_off + tv * kv_dim + kvh_off
+                let dv: u64 = 0u64
+                while dv < head_dim {
+                    sc.xb[q_off + dv] += a * kv.v[v_off + dv]
+                    dv += 1u64
+                }
+                tv += 1u64
+            }
+            hd += 1u64
+        }
+
+        matvec_weight_par(mut sc.xb2.view_of_mut(), weights, lw.wo.offset, lw.wo.dtype, h_dim, h_dim, sc.xb.view_of())?
+        add_inplace(mut sc.x.view_of_mut(), sc.xb2.view_of())
+
+        rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), lw.ffn_norm.view_of(), cfg.rms_norm_eps)
+        matvec_weight_par(mut sc.hb.view_of_mut(), weights, lw.w_gate.offset, lw.w_gate.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
+        matvec_weight_par(mut sc.hb2.view_of_mut(), weights, lw.w_up.offset, lw.w_up.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
+        swiglu_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of())
+        matvec_weight_par(mut sc.xb.view_of_mut(), weights, lw.w_down.offset, lw.w_down.dtype, h_dim, cfg.intermediate_dim, sc.hb.view_of())?
+        add_inplace(mut sc.x.view_of_mut(), sc.xb.view_of())
+
+        l += 1u64
+    }
+
+    rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), m.final_norm.view_of(), cfg.rms_norm_eps)
+    matvec_weight_par(mut sc.logits.view_of_mut(), weights, m.lm_head.offset, m.lm_head.dtype, cfg.vocab_size, h_dim, sc.xb.view_of())?
+}
+
+/// Prefills `prompt_tokens` and autoregressively generates up to `max_new_tokens` new tokens.
+pub fn Model.generate(
+    m: Model,
+    weights: [u8],
+    prompt_tokens: [u64],
+    max_new_tokens: u64,
+    mut sampler: Sampler,
+    eos_id: Option<u64>,
+) -> Vec<u64> fails { Error } {
+    if prompt_tokens.is_empty() {
+        fail Error.invalid_config("prompt_tokens must not be empty")
+    }
+    let kv = KvCache.new(m.config)
+    let sc = Scratch.new(m.config)
+    let history: Vec<u64> = []
+    let generated: Vec<u64> = []
+    let pos: u64 = 0u64
+
+    for tok in prompt_tokens {
+        m.forward_token(weights, mut kv, mut sc, tok, pos)?
+        history.push(tok)
+        pos += 1u64
+    }
+
+    let step: u64 = 0u64
+    while step < max_new_tokens && pos < m.config.max_seq_len {
+        let next = sampler.sample(sc.logits.view_of(), history.view_of())
+        if eos_id is .Some(eid) {
+            if next == eid {
+                break
+            }
+        }
+        generated.push(next)
+        history.push(next)
+        if step + 1u64 < max_new_tokens && pos + 1u64 < m.config.max_seq_len {
+            m.forward_token(weights, mut kv, mut sc, next, pos)?
+        }
+        pos += 1u64
+        step += 1u64
+    }
+    generated
+}
