@@ -80,6 +80,16 @@ test "Q8_0 and Q4_0 quant/dequant and fused dot products match reference" {
     let q4_dot = dot_q4_0_bytes(q4_bytes.view_of(), 0u64, x.view_of())
     assert approx(q4_dot, ref_dot, 0.8f32)
 
+    // Hardware `sdot` Q8_0 x Q8_0 and Q4_0 x Q8_0 kernels match reference
+    let xq: Vec<i8> = [0i8; 64].to_vec()
+    let xd: Vec<f32> = [0.0f32; 2].to_vec()
+    let xsum: Vec<i32> = [0i32; 2].to_vec()
+    quantize_x_q8_0(x.view_of(), mut xq, mut xd, mut xsum)
+    let q8_sdot = dot_q8_0_q8_0(q8_bytes.view_of(), 0u64, xq.view_of(), xd.view_of())
+    assert approx(q8_sdot, q8_dot, 0.05f32)
+    let q4_sdot = dot_q4_0_q8_0(q4_bytes.view_of(), 0u64, xq.view_of(), xd.view_of(), xsum.view_of())
+    assert approx(q4_sdot, q4_dot, 0.05f32)
+
     // decode_tensor_f32 matches dot via matvec
     let decoded_q8 = decode_tensor_f32(q8_bytes.view_of(), 0u64, .Q8_0, 64u64)?
     assert approx(dot_f32(decoded_q8.view_of(), x.view_of()), q8_dot, 1.0e-4f32)

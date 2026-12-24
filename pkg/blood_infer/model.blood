@@ -133,9 +133,31 @@ pub struct Scratch {
     pub hb: Vec<f32>,
     pub hb2: Vec<f32>,
     pub logits: Vec<f32>,
+    /// Reusable `Q8_0` quantized activation buffers shared by `sdot` kernels.
+    pub xq: Vec<i8>,
+    pub xd: Vec<f32>,
+    pub xsum: Vec<i32>,
+    /// Contiguous `[q | k | v]` buffer used by fused `matvec_qkv_q8_par`.
+    pub qkv: Vec<f32>,
+}
+
+priv fn zeros_i8(n: u64) -> Vec<i8> {
+    let v: Vec<i8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { v.push(0i8); i += 1u64 }
+    v
+}
+
+priv fn zeros_i32(n: u64) -> Vec<i32> {
+    let v: Vec<i32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n { v.push(0i32); i += 1u64 }
+    v
 }
 
 pub fn Scratch.new(c: ModelConfig) -> Scratch {
+    let max_act = if c.intermediate_dim > c.hidden_dim { c.intermediate_dim } else { c.hidden_dim }
+    let max_blocks = (max_act + QUANT_BLOCK - 1u64) / QUANT_BLOCK
     Scratch {
         x: zeros(c.hidden_dim),
         xb: zeros(c.hidden_dim),
@@ -147,6 +169,10 @@ pub fn Scratch.new(c: ModelConfig) -> Scratch {
         hb: zeros(c.intermediate_dim),
         hb2: zeros(c.intermediate_dim),
         logits: zeros(c.vocab_size),
+        xq: zeros_i8(max_blocks * QUANT_BLOCK),
+        xd: zeros(max_blocks),
+        xsum: zeros_i32(max_blocks),
+        qkv: zeros(c.hidden_dim + c.kv_dim() * 2u64),
     }
 }
 
@@ -317,6 +343,10 @@ pub fn Model.from_gguf_with_config(
     Model { config: config.clone(), tok_embeddings, layers, final_norm, lm_head }
 }
 
+priv fn is_quant_dtype(d: DType) -> bool {
+    (d is .Q8_0) || (d is .Q4_0)
+}
+
 /// Executes one autoregressive forward step for `token_id` at position `pos`.
 ///
 /// Updates `kv` in place and writes final vocabulary logits into `scratch.logits`.
@@ -340,6 +370,8 @@ pub fn Model.forward_token(
     let head_dim = cfg.head_dim()
     let kv_mul = cfg.n_heads / cfg.n_kv_heads
     let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let h_qok = (h_dim % QUANT_BLOCK) == 0u64
+    let i_qok = (cfg.intermediate_dim % QUANT_BLOCK) == 0u64
 
     // 1. Embedding lookup
     load_row_f32(mut sc.x.view_of_mut(), weights, m.tok_embeddings.offset, m.tok_embeddings.dtype, token_id, h_dim)?
@@ -353,10 +385,17 @@ pub fn Model.forward_token(
         // Attention RMSNorm
         rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), lw.attn_norm.view_of(), cfg.rms_norm_eps)
 
-        // Q, K, V projections (+ optional bias)
-        matvec_weight(mut sc.q.view_of_mut(), weights, lw.wq.offset, lw.wq.dtype, h_dim, h_dim, sc.xb.view_of())?
-        matvec_weight(mut sc.k.view_of_mut(), weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of())?
-        matvec_weight(mut sc.v.view_of_mut(), weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of())?
+        // Q, K, V projections (quantize `sc.xb` once and reuse across all 3 projections)
+        if h_qok && (is_quant_dtype(lw.wq.dtype) || is_quant_dtype(lw.wk.dtype) || is_quant_dtype(lw.wv.dtype)) {
+            quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8(mut sc.q, weights, lw.wq.offset, lw.wq.dtype, h_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+            matvec_weight_q8(mut sc.k, weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+            matvec_weight_q8(mut sc.v, weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+        } else {
+            matvec_weight(mut sc.q.view_of_mut(), weights, lw.wq.offset, lw.wq.dtype, h_dim, h_dim, sc.xb.view_of())?
+            matvec_weight(mut sc.k.view_of_mut(), weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of())?
+            matvec_weight(mut sc.v.view_of_mut(), weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of())?
+        }
         if lw.bq is .Some(bq) { add_inplace(mut sc.q.view_of_mut(), bq.view_of()) }
         if lw.bk is .Some(bk) { add_inplace(mut sc.k.view_of_mut(), bk.view_of()) }
         if lw.bv is .Some(bv) { add_inplace(mut sc.v.view_of_mut(), bv.view_of()) }
@@ -420,15 +459,31 @@ pub fn Model.forward_token(
         }
 
         // Output projection + residual
-        matvec_weight(mut sc.xb2.view_of_mut(), weights, lw.wo.offset, lw.wo.dtype, h_dim, h_dim, sc.xb.view_of())?
+        if h_qok && is_quant_dtype(lw.wo.dtype) {
+            quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8(mut sc.xb2, weights, lw.wo.offset, lw.wo.dtype, h_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+        } else {
+            matvec_weight(mut sc.xb2.view_of_mut(), weights, lw.wo.offset, lw.wo.dtype, h_dim, h_dim, sc.xb.view_of())?
+        }
         add_inplace(mut sc.x.view_of_mut(), sc.xb2.view_of())
 
         // FFN RMSNorm + SwiGLU MLP + residual
         rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), lw.ffn_norm.view_of(), cfg.rms_norm_eps)
-        matvec_weight(mut sc.hb.view_of_mut(), weights, lw.w_gate.offset, lw.w_gate.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
-        matvec_weight(mut sc.hb2.view_of_mut(), weights, lw.w_up.offset, lw.w_up.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
+        if h_qok && (is_quant_dtype(lw.w_gate.dtype) || is_quant_dtype(lw.w_up.dtype)) {
+            quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8(mut sc.hb, weights, lw.w_gate.offset, lw.w_gate.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+            matvec_weight_q8(mut sc.hb2, weights, lw.w_up.offset, lw.w_up.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+        } else {
+            matvec_weight(mut sc.hb.view_of_mut(), weights, lw.w_gate.offset, lw.w_gate.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
+            matvec_weight(mut sc.hb2.view_of_mut(), weights, lw.w_up.offset, lw.w_up.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
+        }
         swiglu_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of())
-        matvec_weight(mut sc.xb.view_of_mut(), weights, lw.w_down.offset, lw.w_down.dtype, h_dim, cfg.intermediate_dim, sc.hb.view_of())?
+        if i_qok && is_quant_dtype(lw.w_down.dtype) {
+            quantize_x_q8_0(sc.hb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8(mut sc.xb, weights, lw.w_down.offset, lw.w_down.dtype, h_dim, cfg.intermediate_dim, sc.hb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+        } else {
+            matvec_weight(mut sc.xb.view_of_mut(), weights, lw.w_down.offset, lw.w_down.dtype, h_dim, cfg.intermediate_dim, sc.hb.view_of())?
+        }
         add_inplace(mut sc.x.view_of_mut(), sc.xb.view_of())
 
         l += 1u64
@@ -436,13 +491,18 @@ pub fn Model.forward_token(
 
     // 3. Final RMSNorm + LM head projection
     rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), m.final_norm.view_of(), cfg.rms_norm_eps)
-    matvec_weight(mut sc.logits.view_of_mut(), weights, m.lm_head.offset, m.lm_head.dtype, cfg.vocab_size, h_dim, sc.xb.view_of())?
+    if h_qok && is_quant_dtype(m.lm_head.dtype) {
+        quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+        matvec_weight_q8(mut sc.logits, weights, m.lm_head.offset, m.lm_head.dtype, cfg.vocab_size, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+    } else {
+        matvec_weight(mut sc.logits.view_of_mut(), weights, m.lm_head.offset, m.lm_head.dtype, cfg.vocab_size, h_dim, sc.xb.view_of())?
+    }
 }
 
 /// Multi-core autoregressive forward step for `token_id` at position `pos`.
 ///
-/// Identical numerical semantics to `forward_token`, parallelizing every matrix-vector
-/// projection across `std.tasks.Tasks` workers.
+/// Uses hardware `std.simd.i8x16.sdot` (`Q8_0 × Q8_0`, `Q4_0 × Q8_0`) and `f32x8`/`f16x8` SIMD
+/// parallelized across `std.tasks.Tasks` workers.
 pub fn Model.forward_token_par(
     m: Model,
     weights: [u8],
@@ -463,6 +523,8 @@ pub fn Model.forward_token_par(
     let head_dim = cfg.head_dim()
     let kv_mul = cfg.n_heads / cfg.n_kv_heads
     let scale = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let h_qok = (h_dim % QUANT_BLOCK) == 0u64
+    let i_qok = (cfg.intermediate_dim % QUANT_BLOCK) == 0u64
 
     // Precompute RoPE sin/cos once for this token position (reused across all layers).
     let half = head_dim / 2u64
@@ -472,7 +534,8 @@ pub fn Model.forward_token_par(
     let rj: u64 = 0u64
     while rj < half {
         let exponent = (2u64 * rj).to_f32() / head_dim.to_f32()
-        let angle = pos_f / std.f32.pow(cfg.rope_theta, exponent)
+        let freq = 1.0f32 / std.f32.pow(cfg.rope_theta, exponent)
+        let angle = pos_f * freq
         let sc_pair = std.f32.sin_cos(angle)
         sin_buf.push(sc_pair.0)
         cos_buf.push(sc_pair.1)
@@ -488,9 +551,39 @@ pub fn Model.forward_token_par(
 
         rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), lw.attn_norm.view_of(), cfg.rms_norm_eps)
 
-        matvec_weight_par(mut sc.q.view_of_mut(), weights, lw.wq.offset, lw.wq.dtype, h_dim, h_dim, sc.xb.view_of())?
-        matvec_weight_par(mut sc.k.view_of_mut(), weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of())?
-        matvec_weight_par(mut sc.v.view_of_mut(), weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of())?
+        if h_qok && lw.wq.dtype == lw.wk.dtype && lw.wk.dtype == lw.wv.dtype && is_quant_dtype(lw.wq.dtype) {
+            quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_qkv_q8_par(
+                mut sc.qkv,
+                weights,
+                lw.wq.offset,
+                lw.wk.offset,
+                lw.wv.offset,
+                lw.wq.dtype,
+                h_dim,
+                kv_dim,
+                sc.xq.view_of(),
+                sc.xd.view_of(),
+                sc.xsum.view_of(),
+            )?
+            let qi: u64 = 0u64
+            while qi < h_dim { sc.q[qi] = sc.qkv[qi]; qi += 1u64 }
+            let ki: u64 = 0u64
+            while ki < kv_dim {
+                sc.k[ki] = sc.qkv[h_dim + ki]
+                sc.v[ki] = sc.qkv[h_dim + kv_dim + ki]
+                ki += 1u64
+            }
+        } else if h_qok && (is_quant_dtype(lw.wq.dtype) || is_quant_dtype(lw.wk.dtype) || is_quant_dtype(lw.wv.dtype)) {
+            quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8_par(mut sc.q, weights, lw.wq.offset, lw.wq.dtype, h_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+            matvec_weight_q8_par(mut sc.k, weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+            matvec_weight_q8_par(mut sc.v, weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+        } else {
+            matvec_weight_par(mut sc.q.view_of_mut(), weights, lw.wq.offset, lw.wq.dtype, h_dim, h_dim, sc.xb.view_of())?
+            matvec_weight_par(mut sc.k.view_of_mut(), weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of())?
+            matvec_weight_par(mut sc.v.view_of_mut(), weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of())?
+        }
         if lw.bq is .Some(bq) { add_inplace(mut sc.q.view_of_mut(), bq.view_of()) }
         if lw.bk is .Some(bk) { add_inplace(mut sc.k.view_of_mut(), bk.view_of()) }
         if lw.bv is .Some(bv) { add_inplace(mut sc.v.view_of_mut(), bv.view_of()) }
@@ -567,21 +660,58 @@ pub fn Model.forward_token_par(
             hd += 1u64
         }
 
-        matvec_weight_par(mut sc.xb2.view_of_mut(), weights, lw.wo.offset, lw.wo.dtype, h_dim, h_dim, sc.xb.view_of())?
+        if h_qok && is_quant_dtype(lw.wo.dtype) {
+            quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8_par(mut sc.xb2, weights, lw.wo.offset, lw.wo.dtype, h_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+        } else {
+            matvec_weight_par(mut sc.xb2.view_of_mut(), weights, lw.wo.offset, lw.wo.dtype, h_dim, h_dim, sc.xb.view_of())?
+        }
         add_inplace(mut sc.x.view_of_mut(), sc.xb2.view_of())
 
         rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), lw.ffn_norm.view_of(), cfg.rms_norm_eps)
-        matvec_weight_par(mut sc.hb.view_of_mut(), weights, lw.w_gate.offset, lw.w_gate.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
-        matvec_weight_par(mut sc.hb2.view_of_mut(), weights, lw.w_up.offset, lw.w_up.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
-        swiglu_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of())
-        matvec_weight_par(mut sc.xb.view_of_mut(), weights, lw.w_down.offset, lw.w_down.dtype, h_dim, cfg.intermediate_dim, sc.hb.view_of())?
+        if h_qok && lw.w_gate.dtype == lw.w_up.dtype && is_quant_dtype(lw.w_gate.dtype) {
+            quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_swiglu_q8_par(
+                mut sc.hb,
+                weights,
+                lw.w_gate.offset,
+                lw.w_gate.dtype,
+                lw.w_up.offset,
+                lw.w_up.dtype,
+                cfg.intermediate_dim,
+                h_dim,
+                sc.xq.view_of(),
+                sc.xd.view_of(),
+                sc.xsum.view_of(),
+            )?
+        } else if h_qok && (is_quant_dtype(lw.w_gate.dtype) || is_quant_dtype(lw.w_up.dtype)) {
+            quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8_par(mut sc.hb, weights, lw.w_gate.offset, lw.w_gate.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+            matvec_weight_q8_par(mut sc.hb2, weights, lw.w_up.offset, lw.w_up.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+            swiglu_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of())
+        } else {
+            matvec_weight_par(mut sc.hb.view_of_mut(), weights, lw.w_gate.offset, lw.w_gate.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
+            matvec_weight_par(mut sc.hb2.view_of_mut(), weights, lw.w_up.offset, lw.w_up.dtype, cfg.intermediate_dim, h_dim, sc.xb.view_of())?
+            swiglu_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of())
+        }
+        if i_qok && is_quant_dtype(lw.w_down.dtype) {
+            quantize_x_q8_0(sc.hb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8_par(mut sc.xb, weights, lw.w_down.offset, lw.w_down.dtype, h_dim, cfg.intermediate_dim, sc.hb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+        } else {
+            matvec_weight_par(mut sc.xb.view_of_mut(), weights, lw.w_down.offset, lw.w_down.dtype, h_dim, cfg.intermediate_dim, sc.hb.view_of())?
+        }
         add_inplace(mut sc.x.view_of_mut(), sc.xb.view_of())
 
         l += 1u64
     }
 
     rmsnorm(mut sc.xb.view_of_mut(), sc.x.view_of(), m.final_norm.view_of(), cfg.rms_norm_eps)
-    matvec_weight_par(mut sc.logits.view_of_mut(), weights, m.lm_head.offset, m.lm_head.dtype, cfg.vocab_size, h_dim, sc.xb.view_of())?
+    if h_qok && is_quant_dtype(m.lm_head.dtype) {
+        quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+        matvec_weight_q8_par(mut sc.logits, weights, m.lm_head.offset, m.lm_head.dtype, cfg.vocab_size, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+    } else {
+        matvec_weight_par(mut sc.logits.view_of_mut(), weights, m.lm_head.offset, m.lm_head.dtype, cfg.vocab_size, h_dim, sc.xb.view_of())?
+    }
 }
 
 /// Prefills `prompt_tokens` and autoregressively generates up to `max_new_tokens` new tokens.

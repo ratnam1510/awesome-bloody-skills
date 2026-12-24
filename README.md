@@ -89,9 +89,9 @@ blood build infer_cli.main --release -o /tmp/infer_cli
 /tmp/infer_cli --model path/to/model.gguf --prompt "Once upon a time" --max-tokens 64
 ```
 
-Measured on Apple M6 (12 cores, `--release`):
-- `SmolLM2-135M-Instruct-Q8_0.gguf` (144 MB): `52.9 tok/s` (1 core) → **`100.7 tok/s`** (multi-core)
-- `Qwen2.5-0.5B-Instruct-Q4_0.gguf` (428 MB): `11.6 tok/s` (1 core) → **`46.4 tok/s`** (multi-core)
+Measured on Apple M6 (12 cores, `--release`, hardware `std.simd.i8x16.sdot` + fused `Q/K/V` + fused `gate/up/SwiGLU`):
+- `SmolLM2-135M-Instruct-Q8_0.gguf` (144 MB): `52.9 tok/s` (orig 1-core) → `146.4 tok/s` (1-core `sdot`) → **`216.0 tok/s`** (multi-core, **31.1 GB/s** effective!)
+- `Qwen2.5-0.5B-Instruct-Q4_0.gguf` (428 MB): `11.6 tok/s` (orig 1-core) → `40.7 tok/s` (1-core `sdot`) → **`105.7 tok/s`** (multi-core, **45.2 GB/s** effective!)
 
 ## Verification
 

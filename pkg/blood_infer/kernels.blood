@@ -302,6 +302,386 @@ pub fn matvec_weight(
     }
 }
 
+/// Quantizes `f32` activation vector `x` (length multiple of 32) into parallel `Q8_0` buffers
+/// (`xq`: `i8` quants, `xd`: `f32` block scales, `xsum`: `i32` block sums for `Q4_0` bias term).
+pub fn quantize_x_q8_0(x: [f32], mut xq: [i8], mut xd: [f32], mut xsum: [i32]) {
+    let blocks = x.len() / QUANT_BLOCK
+    let b: u64 = 0u64
+    while b < blocks {
+        let base = b * QUANT_BLOCK
+        let max_v = std.simd.f32x8.splat(0.0f32)
+        max_v = std.simd.f32x8.max(max_v, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base)))
+        max_v = std.simd.f32x8.max(max_v, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base + 8u64)))
+        max_v = std.simd.f32x8.max(max_v, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base + 16u64)))
+        max_v = std.simd.f32x8.max(max_v, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base + 24u64)))
+        let amax = std.simd.f32x8.reduce_max(max_v)
+        let d: f32 = amax / 127.0f32
+        let id: f32 = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+        xd[b] = d
+        let s: i32 = 0i32
+        let k: u64 = 0u64
+        while k < QUANT_BLOCK {
+            let v = x[base + k] * id
+            let q = if v >= 0.0f32 { (v + 0.5f32).to_i32_sat() } else { (v - 0.5f32).to_i32_sat() }
+            let qc = if q < -127i32 { -127i32 } else if q > 127i32 { 127i32 } else { q }
+            xq[base + k] = qc.to_i8()
+            s += qc
+            k += 1u64
+        }
+        xsum[b] = s
+        b += 1u64
+    }
+}
+
+/// Hardware `sdot` `Q8_0 × Q8_0` dot product (`2×` unrolled, `2 × std.simd.i8x16.sdot` per block).
+pub fn dot_q8_0_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32]) -> f32 {
+    let blocks = xd.len()
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let total0: f32 = 0.0f32
+    let total1: f32 = 0.0f32
+    let b: u64 = 0u64
+    while b + 2u64 <= blocks {
+        let boff0 = w_off + b * Q8_0_BLOCK_BYTES
+        let boff1 = boff0 + Q8_0_BLOCK_BYTES
+        let xbase0 = b * QUANT_BLOCK
+        let xbase1 = xbase0 + QUANT_BLOCK
+
+        let acc0 = std.simd.i8x16.sdot(
+            zero4,
+            std.simd.i8x16.load(w_bytes, boff0 + 2u64),
+            std.simd.i8x16.load_slice(xq, xbase0),
+        )
+        let acc1 = std.simd.i8x16.sdot(
+            zero4,
+            std.simd.i8x16.load(w_bytes, boff1 + 2u64),
+            std.simd.i8x16.load_slice(xq, xbase1),
+        )
+        acc0 = std.simd.i8x16.sdot(
+            acc0,
+            std.simd.i8x16.load(w_bytes, boff0 + 18u64),
+            std.simd.i8x16.load_slice(xq, xbase0 + 16u64),
+        )
+        acc1 = std.simd.i8x16.sdot(
+            acc1,
+            std.simd.i8x16.load(w_bytes, boff1 + 18u64),
+            std.simd.i8x16.load_slice(xq, xbase1 + 16u64),
+        )
+
+        let dw0 = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff0)).to_f32()
+        let dw1 = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff1)).to_f32()
+        total0 += std.simd.i32x4.reduce_add(acc0).to_f32() * (dw0 * xd[b])
+        total1 += std.simd.i32x4.reduce_add(acc1).to_f32() * (dw1 * xd[b + 1u64])
+        b += 2u64
+    }
+    while b < blocks {
+        let boff = w_off + b * Q8_0_BLOCK_BYTES
+        let qoff = boff + 2u64
+        let xbase = b * QUANT_BLOCK
+        let acc = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(w_bytes, qoff), std.simd.i8x16.load_slice(xq, xbase))
+        acc = std.simd.i8x16.sdot(acc, std.simd.i8x16.load(w_bytes, qoff + 16u64), std.simd.i8x16.load_slice(xq, xbase + 16u64))
+        let dw = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff)).to_f32()
+        total0 += std.simd.i32x4.reduce_add(acc).to_f32() * (dw * xd[b])
+        b += 1u64
+    }
+    total0 + total1
+}
+
+/// Hardware `sdot` `Q4_0 × Q8_0` dot product (`2×` unrolled, zero-subtraction `sum_qx` trick).
+pub fn dot_q4_0_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32], xsum: [i32]) -> f32 {
+    let blocks = xd.len()
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let tmp0: [u8; 16] = [0u8; 16]
+    let tmp1: [u8; 16] = [0u8; 16]
+    let mask = 0x0F0F_0F0F_0F0F_0F0Fu64
+    let total0: f32 = 0.0f32
+    let total1: f32 = 0.0f32
+    let b: u64 = 0u64
+    while b + 2u64 <= blocks {
+        let boff0 = w_off + b * Q4_0_BLOCK_BYTES
+        let boff1 = boff0 + Q4_0_BLOCK_BYTES
+        let xbase0 = b * QUANT_BLOCK
+        let xbase1 = xbase0 + QUANT_BLOCK
+
+        let p0a = std.bytes.load_u64_le(w_bytes, boff0 + 2u64)
+        let p0b = std.bytes.load_u64_le(w_bytes, boff0 + 10u64)
+        let p1a = std.bytes.load_u64_le(w_bytes, boff1 + 2u64)
+        let p1b = std.bytes.load_u64_le(w_bytes, boff1 + 10u64)
+
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, p0a & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, p0b & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 0u64, p1a & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 8u64, p1b & mask)
+        let acc0 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp0, 0u64), std.simd.i8x16.load_slice(xq, xbase0))
+        let acc1 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp1, 0u64), std.simd.i8x16.load_slice(xq, xbase1))
+
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, (p0a >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, (p0b >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 0u64, (p1a >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 8u64, (p1b >> 4) & mask)
+        acc0 = std.simd.i8x16.sdot(acc0, std.simd.i8x16.load(tmp0, 0u64), std.simd.i8x16.load_slice(xq, xbase0 + 16u64))
+        acc1 = std.simd.i8x16.sdot(acc1, std.simd.i8x16.load(tmp1, 0u64), std.simd.i8x16.load_slice(xq, xbase1 + 16u64))
+
+        let d0 = std.simd.i32x4.reduce_add(acc0) - 8i32 * xsum[b]
+        let d1 = std.simd.i32x4.reduce_add(acc1) - 8i32 * xsum[b + 1u64]
+        let dw0 = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff0)).to_f32()
+        let dw1 = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff1)).to_f32()
+        total0 += d0.to_f32() * (dw0 * xd[b])
+        total1 += d1.to_f32() * (dw1 * xd[b + 1u64])
+        b += 2u64
+    }
+    while b < blocks {
+        let boff = w_off + b * Q4_0_BLOCK_BYTES
+        let poff = boff + 2u64
+        let xbase = b * QUANT_BLOCK
+        let p0 = std.bytes.load_u64_le(w_bytes, poff)
+        let p1 = std.bytes.load_u64_le(w_bytes, poff + 8u64)
+
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, p0 & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, p1 & mask)
+        let acc = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp0, 0u64), std.simd.i8x16.load_slice(xq, xbase))
+
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, (p0 >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, (p1 >> 4) & mask)
+        acc = std.simd.i8x16.sdot(acc, std.simd.i8x16.load(tmp0, 0u64), std.simd.i8x16.load_slice(xq, xbase + 16u64))
+
+        let dot_i = std.simd.i32x4.reduce_add(acc) - 8i32 * xsum[b]
+        let dw = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff)).to_f32()
+        total0 += dot_i.to_f32() * (dw * xd[b])
+        b += 1u64
+    }
+    total0 + total1
+}
+
+/// Fused multi-core `gate + up + SwiGLU` projection writing `silu(gate(x)) * up(x)` into `out`
+/// in a single `par_for_chunks_mut` barrier.
+pub fn matvec_swiglu_q8_par(
+    mut out: [f32],
+    w_bytes: [u8],
+    gate_off: u64,
+    gate_dtype: DType,
+    up_off: u64,
+    up_dtype: DType,
+    rows: u64,
+    cols: u64,
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+) needs { std.tasks.Tasks } fails { Error } {
+    if out.len() != rows || gate_dtype != up_dtype || (!(gate_dtype is .Q8_0) && !(gate_dtype is .Q4_0)) {
+        fail Error.unsupported_dtype("matvec_swiglu_q8_par requires matching Q8_0/Q4_0 weights")
+    }
+    let blocks = cols / QUANT_BLOCK
+    let row_bytes = gate_dtype.byte_size(cols)?
+    let xqv: [i8] = xq[0..cols]
+    let xdv: [f32] = xd[0..blocks]
+    let xsv: [i32] = xsum[0..blocks]
+    let chunk_len: u64 = if rows >= 4_096u64 { 256u64 } else if rows >= 1_024u64 { 128u64 } else { 64u64 }
+    match gate_dtype {
+        .Q8_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                let r_off = (base_row + i) * row_bytes
+                let g = dot_q8_0_q8_0(w_bytes, gate_off + r_off, xqv, xdv)
+                let u = dot_q8_0_q8_0(w_bytes, up_off + r_off, xqv, xdv)
+                chunk[i] = silu(g) * u
+                i += 1u64
+            }
+        },
+        .Q4_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                let r_off = (base_row + i) * row_bytes
+                let g = dot_q4_0_q8_0(w_bytes, gate_off + r_off, xqv, xdv, xsv)
+                let u = dot_q4_0_q8_0(w_bytes, up_off + r_off, xqv, xdv, xsv)
+                chunk[i] = silu(g) * u
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Fused multi-core `Q + K + V` projection into one contiguous buffer `[q | k | v]`
+/// in a single `par_for_chunks_mut` barrier (cuts 2 barriers per layer!).
+pub fn matvec_qkv_q8_par(
+    mut qkv_out: [f32],
+    w_bytes: [u8],
+    q_off: u64,
+    k_off: u64,
+    v_off: u64,
+    dtype: DType,
+    h_dim: u64,
+    kv_dim: u64,
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+) needs { std.tasks.Tasks } fails { Error } {
+    let total_rows = h_dim + kv_dim + kv_dim
+    if qkv_out.len() != total_rows || (!(dtype is .Q8_0) && !(dtype is .Q4_0)) {
+        fail Error.unsupported_dtype("matvec_qkv_q8_par requires matching Q8_0/Q4_0 weights")
+    }
+    let blocks = h_dim / QUANT_BLOCK
+    let row_bytes = dtype.byte_size(h_dim)?
+    let xqv: [i8] = xq[0..h_dim]
+    let xdv: [f32] = xd[0..blocks]
+    let xsv: [i32] = xsum[0..blocks]
+    let q_end = h_dim
+    let k_end = h_dim + kv_dim
+    let chunk_len: u64 = if total_rows >= 2_048u64 { 128u64 } else { 64u64 }
+    match dtype {
+        .Q8_0 => std.tasks.par_for_chunks_mut(mut qkv_out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                let gr = base_row + i
+                let w_row_off = if gr < q_end {
+                    q_off + gr * row_bytes
+                } else if gr < k_end {
+                    k_off + (gr - q_end) * row_bytes
+                } else {
+                    v_off + (gr - k_end) * row_bytes
+                }
+                chunk[i] = dot_q8_0_q8_0(w_bytes, w_row_off, xqv, xdv)
+                i += 1u64
+            }
+        },
+        .Q4_0 => std.tasks.par_for_chunks_mut(mut qkv_out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                let gr = base_row + i
+                let w_row_off = if gr < q_end {
+                    q_off + gr * row_bytes
+                } else if gr < k_end {
+                    k_off + (gr - q_end) * row_bytes
+                } else {
+                    v_off + (gr - k_end) * row_bytes
+                }
+                chunk[i] = dot_q4_0_q8_0(w_bytes, w_row_off, xqv, xdv, xsv)
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Multi-core row-parallel matvec using pre-quantized `Q8_0` activations (`sdot`) for `Q8_0`/`Q4_0`
+/// weights and `f32x8`/`f16x8` SIMD for floating-point weights.
+pub fn matvec_weight_q8_par(
+    mut out: [f32],
+    w_bytes: [u8],
+    w_off: u64,
+    dtype: DType,
+    rows: u64,
+    cols: u64,
+    x: [f32],
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+) needs { std.tasks.Tasks } fails { Error } {
+    if !(dtype is .Q8_0) && !(dtype is .Q4_0) {
+        matvec_weight_par(mut out, w_bytes, w_off, dtype, rows, cols, x)?
+        return ()
+    }
+    if out.len() != rows || x.len() < cols {
+        matvec_weight(mut out, w_bytes, w_off, dtype, rows, cols, x)?
+        return ()
+    }
+    let blocks = cols / QUANT_BLOCK
+    let row_bytes = dtype.byte_size(cols)?
+    let total_bytes = std.u64.checked_mul(rows, row_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec_q8_par byte size overflow"),
+    }
+    let end = std.u64.checked_add(w_off, total_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec_q8_par offset overflow"),
+    }
+    if end > w_bytes.len() {
+        fail Error.out_of_bounds("matvec_q8_par weight slice extends past EOF")
+    }
+    let xqv: [i8] = xq[0..cols]
+    let xdv: [f32] = xd[0..blocks]
+    let xsv: [i32] = xsum[0..blocks]
+    let chunk_len: u64 = if rows >= 32_768u64 {
+        512u64
+    } else if rows >= 4_096u64 {
+        256u64
+    } else if rows >= 1_024u64 {
+        128u64
+    } else {
+        32u64
+    }
+    match dtype {
+        .Q8_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                chunk[i] = dot_q8_0_q8_0(w_bytes, w_off + (base_row + i) * row_bytes, xqv, xdv)
+                i += 1u64
+            }
+        },
+        .Q4_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                chunk[i] = dot_q4_0_q8_0(w_bytes, w_off + (base_row + i) * row_bytes, xqv, xdv, xsv)
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Single-threaded matvec using pre-quantized `Q8_0` activations (`sdot`) for `Q8_0`/`Q4_0` weights.
+pub fn matvec_weight_q8(
+    mut out: [f32],
+    w_bytes: [u8],
+    w_off: u64,
+    dtype: DType,
+    rows: u64,
+    cols: u64,
+    x: [f32],
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+) fails { Error } {
+    if !(dtype is .Q8_0) && !(dtype is .Q4_0) {
+        matvec_weight(mut out, w_bytes, w_off, dtype, rows, cols, x)?
+        return ()
+    }
+    let blocks = cols / QUANT_BLOCK
+    let row_bytes = dtype.byte_size(cols)?
+    let total_bytes = std.u64.checked_mul(rows, row_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec_q8 byte size overflow"),
+    }
+    let end = std.u64.checked_add(w_off, total_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec_q8 offset overflow"),
+    }
+    if end > w_bytes.len() {
+        fail Error.out_of_bounds("matvec_q8 weight slice extends past EOF")
+    }
+    let xqv: [i8] = xq[0..cols]
+    let xdv: [f32] = xd[0..blocks]
+    let xsv: [i32] = xsum[0..blocks]
+    let r: u64 = 0u64
+    match dtype {
+        .Q8_0 => {
+            while r < rows {
+                out[r] = dot_q8_0_q8_0(w_bytes, w_off + r * row_bytes, xqv, xdv)
+                r += 1u64
+            }
+        }
+        .Q4_0 => {
+            while r < rows {
+                out[r] = dot_q4_0_q8_0(w_bytes, w_off + r * row_bytes, xqv, xdv, xsv)
+                r += 1u64
+            }
+        }
+        _ => (),
+    }
+}
+
 /// Multi-core row-parallel matrix-vector product using `std.tasks.par_for_chunks_mut`.
 ///
 /// Falls back to single-threaded `matvec_weight` for small matrices (`rows < 128`).
