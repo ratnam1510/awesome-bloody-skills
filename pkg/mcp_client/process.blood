@@ -1,0 +1,112 @@
+/// An MCP server running as a child process, spoken to over stdin and stdout, one message a line.
+namespace mcp_client;
+
+/// How long [[ServerProcess.close]] waits for a server to exit before killing it.
+pub const CLOSE_GRACE_NS: u64 = 2_000_000_000u64
+
+/// A running server. Its stderr goes to this process's stderr.
+pub struct ServerProcess {
+    priv child: std.sys.IoChild,
+    priv framer: mcp.StdioFramer,
+    priv chunk: std.bytes.Bytes,
+}
+
+/// What [[ServerProcess.receive]] found.
+@derive(std.Eq, std.Show)
+pub enum Received {
+    /// One complete message.
+    Line { text: str },
+    /// Nothing complete arrived in time.
+    Idle,
+    /// The server closed its stdout.
+    Closed,
+}
+
+/// Builds the command for a server. `env` is added to this process's environment, replacing
+/// variables of the same name. An empty `cwd` means the current directory.
+pub fn server_command(program: str, args: Vec<str>, cwd: str, env: [(str, str)]) -> std.sys.Command needs { std.sys.Env } {
+    let full: Option<Vec<str>> = if env.is_empty() {
+        .None
+    } else {
+        let entries: Vec<str> = []
+        for v in std.sys.Env.vars() {
+            let replaced = for e in env {
+                if e.0 == v.0 { break true }
+            } else { false }
+            if !replaced {
+                entries.push("${v.0}=${v.1}")
+            }
+        }
+        for e in env {
+            entries.push("${e.0}=${e.1}")
+        }
+        .Some(entries)
+    }
+    std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: full,
+        stdout: .Capture,
+        stderr: .Inherit,
+        timeout_ns: 0u64,
+    }
+}
+
+/// Starts `cmd` in a process group of its own, so closing it also reaches what it started.
+pub fn ServerProcess.spawn(cmd: std.sys.Command) -> ServerProcess needs { std.sys.Process } fails { std.sys.IoError } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    ServerProcess {
+        child: std.sys.spawn_io(cmd, options)?,
+        framer: mcp.StdioFramer.new(),
+        chunk: std.bytes.Bytes.with_capacity(65_536u64),
+    }
+}
+
+/// Sends one JSON-RPC message.
+pub fn ServerProcess.send(mut p: ServerProcess, message: str) fails { std.sys.IoError } {
+    let wire = mcp.encode_stdio_line(message)
+    p.child.write_all(wire.view_of())?
+}
+
+/// Waits up to `timeout_ns` for the server to say something and returns the next whole message.
+/// Zero only looks at what is already there. `.Idle` can come early, when only the first part of
+/// a message has arrived; the next call goes on from there.
+/// Fails with `mcp.Error` when the server sends an oversized or non-UTF-8 line.
+pub fn ServerProcess.receive(mut p: ServerProcess, timeout_ns: u64) -> Received fails { std.sys.IoError, mcp.Error } {
+    let wait = timeout_ns
+    loop {
+        if p.framer.next_frame()? is .Some(text) {
+            return .Line { text }
+        }
+        p.chunk.clear()
+        let n = p.child.read_stdout_within(mut p.chunk, wait) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .Idle,
+            e => fail e,
+        }
+        if n == 0u64 {
+            return match p.framer.finish()? {
+                .Some(text) => .Line { text },
+                .None => .Closed,
+            }
+        }
+        p.framer.push(p.chunk.view_of())?
+        wait = 0u64
+    }
+}
+
+/// Closes the server's stdin, which asks it to exit, and kills its process group if it is still
+/// running after `grace_ns`.
+pub fn ServerProcess.close(move p: ServerProcess, grace_ns: u64) needs { std.sys.Process } {
+    let ServerProcess { child, .. } = move p
+    child.close_stdin()
+    let _ = child.wait_within(grace_ns) catch { std.sys.IoError { .. } => .None }
+    // Also after a clean exit: it takes along whatever the server left running in its group.
+    child.abort()
+}

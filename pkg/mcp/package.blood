@@ -1,3 +1,4 @@
+/// MCP server SDK: Model Context Protocol types, JSON codecs, schema validation and transports, without any I/O.
 Package {
     name: "mcp"
     version: "0.1.0"

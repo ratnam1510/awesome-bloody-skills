@@ -264,3 +264,16 @@ test "outbound notifications from JSON-only POST are buffered for GET SSE" {
     assert stream.body.contains("notifications/message")
     assert stream.body.contains("running")
 }
+
+test "StdioFramer finds frames that arrive in pieces, before and after finish" {
+    let f = StdioFramer.new()
+    f.push(std.bytes.of_str("{\"a\""))?
+    assert f.next_frame()?.is_none()
+    f.push(std.bytes.of_str(":1}\n{\"b\":2}\n{\"c"))?
+    assert f.next_frame()? == .Some("{\"a\":1}")
+    assert f.next_frame()? == .Some("{\"b\":2}")
+    assert f.next_frame()?.is_none()
+    assert f.finish()? == .Some("{\"c")
+    f.push(std.bytes.of_str("x\n"))?
+    assert f.next_frame()? == .Some("x")
+}

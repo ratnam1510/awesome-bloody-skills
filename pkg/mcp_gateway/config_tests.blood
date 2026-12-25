@@ -1,0 +1,52 @@
+namespace mcp_gateway;
+
+priv fn refusal(json: str) -> str {
+    try { Config.parse(json)?; "" } catch { ConfigError { message } => message }
+}
+
+test "a full configuration is read" {
+    let c = Config.parse("{\"logFile\":\"/tmp/l\",\"mcpServers\":{\"git-hub\":{\"type\":\"stdio\",\"command\":\"npx\",\"args\":[\"-y\",\"x\"],\"env\":{\"T\":\"1\"},\"cwd\":\"/w\",\"allow\":[\"get_*\"],\"deny\":[\"get_key\"],\"callsPerMinute\":30,\"timeoutMs\":1000},\"off\":{\"command\":\"x\",\"disabled\":true}}}")?
+    assert c.log_file == .Some("/tmp/l")
+    assert c.servers == [ServerSpec {
+        name: "git-hub", command: "npx", args: ["-y", "x"], cwd: "/w", env: [("T", "1")],
+        allow: .Some(["get_*"]), deny: ["get_key"], calls_per_minute: .Some(30u64), timeout_ms: 1000u64,
+    }]
+}
+
+test "mistakes that would loosen the policy are refused" {
+    assert refusal("{\"mcpServers\":{\"a\":{\"command\":\"x\",\"alow\":[]}}}").contains("unknown field 'alow'")
+    assert refusal("{\"mcpServers\":{\"a\":{\"command\":\"x\",\"deny\":[\"a\"],\"deny\":[]}}}").contains("twice")
+    assert refusal("{\"mcpServers\":{\"a\":{\"command\":\"x\",\"deny\":[\"*_key\"]}}}").contains("only works at the end")
+    assert refusal("{\"mcpServers\":{\"a\":{\"command\":\"x\",\"callsPerMinute\":0}}}").contains("above 0")
+    assert refusal("{\"mcpServers\":{\"a\":{\"command\":\"x\",\"allow\":\"b\"}}}").contains("list of strings")
+}
+
+test "unusable configurations are refused" {
+    assert refusal("{").contains("not valid JSON")
+    assert refusal("{}").contains("names no enabled server")
+    assert refusal("{\"mcpServers\":{\"a\":{}}}").contains("'command' is missing")
+    assert refusal("{\"mcpServers\":{\"a\":{\"url\":\"https://x\"}}}").contains("only stdio")
+    for name in ["", "a__b", "a_", "a b", "é"] {
+        assert refusal("{\"mcpServers\":{\"$name\":{\"command\":\"x\"}}}").contains("names may use")
+    }
+}
+
+test "an empty allowlist permits nothing and deny beats allow" {
+    let s = ServerSpec { name: "a", command: "x" }
+    assert s.permits("anything")
+    assert !ServerSpec { allow: .Some([]), ..s.clone() }.permits("t")
+    let both = ServerSpec { allow: .Some(["*"]), deny: ["rm*"], ..s.clone() }
+    assert both.permits("ls") && !both.permits("rm") && !both.permits("rmdir")
+}
+
+test "names split at the first separator" {
+    assert split_name("a__b") == .Some(("a", "b"))
+    assert split_name("a__b__c") == .Some(("a", "b__c"))
+    assert split_name("a___b") == .Some(("a", "_b"))
+    assert split_name("a").is_none() && split_name("__b").is_none() && split_name("a__").is_none()
+}
+
+test "log lines are JSON without arguments" {
+    let r = CallRecord { server: "a", tool: "t\"", outcome: .RateLimited, duration_ms: 3u64 }
+    assert log_line(r, 5i64) == "{\"timeMs\":5,\"server\":\"a\",\"tool\":\"t\\\"\",\"outcome\":\"rate_limited\",\"durationMs\":3}\n"
+}

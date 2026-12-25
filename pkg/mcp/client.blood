@@ -1,0 +1,248 @@
+/// Client-side codecs: encodes what an MCP client sends and decodes what a server answers.
+///
+/// Pure Blood, zero I/O. `mcp_client` builds a live stdio client on top of these.
+namespace mcp;
+
+/// Encodes the params of an `initialize` request.
+pub fn encode_initialize_params(p: InitializeParams) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("protocolVersion", p.protocol_version)
+    w.key("capabilities")
+    write_client_capabilities(mut w, p.capabilities)
+    w.key("clientInfo")
+    write_implementation(mut w, p.client_info)
+    write_meta_opt(mut w, p.meta_json)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes the params of a `tools/call` request. `arguments_json` must be a JSON object.
+pub fn encode_call_tool_params(name: str, arguments_json: str) -> str fails { Error } {
+    let doc = parse_doc(arguments_json)?
+    require_object(doc.root(), "tool arguments")?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    write_raw_field(mut w, "arguments", arguments_json)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes the params of a paginated list request, or `.None` for the first page.
+pub fn encode_cursor_params(cursor: Option<str>) -> Option<str> {
+    if cursor is .Some(c) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("cursor", c)
+        w.end_object()
+        return .Some(w.finish())
+    }
+    .None
+}
+
+/// Decodes the result of an `initialize` request.
+pub fn decode_initialize_result(json: str) -> InitializeResult fails { Error } {
+    let doc = parse_doc(json)?
+    let root = doc.root()
+    require_object(root, "initialize result")?
+    let info = match root.get("serverInfo") {
+        .Some(n) => decode_implementation(n)?,
+        .None => fail Error.invalid_params("missing required field 'serverInfo'"),
+    }
+    let capabilities = match root.get("capabilities") {
+        .Some(n) => decode_server_capabilities(n),
+        .None => ServerCapabilities.default(),
+    }
+    InitializeResult {
+        protocol_version: require_str(root, "protocolVersion")?,
+        capabilities,
+        server_info: info,
+        instructions: opt_str(root, "instructions"),
+        meta_json: opt_raw(root, "_meta"),
+    }
+}
+
+priv fn decode_server_capabilities(node: std.json.DocNode) -> ServerCapabilities {
+    let tools: Option<ListChangedCap> = match node.get("tools") {
+        .Some(n) => .Some(ListChangedCap { list_changed: opt_bool(n, "listChanged") ?? false }),
+        .None => .None,
+    }
+    let resources: Option<ResourcesCap> = match node.get("resources") {
+        .Some(n) => .Some(ResourcesCap {
+            subscribe: opt_bool(n, "subscribe") ?? false,
+            list_changed: opt_bool(n, "listChanged") ?? false,
+        }),
+        .None => .None,
+    }
+    let prompts: Option<ListChangedCap> = match node.get("prompts") {
+        .Some(n) => .Some(ListChangedCap { list_changed: opt_bool(n, "listChanged") ?? false }),
+        .None => .None,
+    }
+    ServerCapabilities {
+        logging: node.get("logging").is_some(),
+        completions: node.get("completions").is_some(),
+        tools,
+        resources,
+        prompts,
+        experimental_json: opt_raw(node, "experimental"),
+        extensions_json: opt_raw(node, "extensions"),
+    }
+}
+
+/// Decodes one page of a `tools/list` result.
+pub fn decode_tools_list_result(json: str) -> Page<Tool> fails { Error } {
+    let doc = parse_doc(json)?
+    let root = doc.root()
+    require_object(root, "tools/list result")?
+    let list = root.get("tools") ?? fail Error.invalid_params("missing required field 'tools'")
+    if !list.is_array() {
+        fail Error.invalid_params("field 'tools' must be an array")
+    }
+    let items: Vec<Tool> = []
+    let it = list.elems()
+    loop {
+        match it.next(list) {
+            .Some(n) => items.push(decode_tool(n)?),
+            .None => break,
+        }
+    }
+    Page { items, next_cursor: opt_str(root, "nextCursor") }
+}
+
+priv fn decode_tool(node: std.json.DocNode) -> Tool fails { Error } {
+    require_object(node, "tool")?
+    let annotations: Option<ToolAnnotations> = match node.get("annotations") {
+        .Some(a) => .Some(ToolAnnotations {
+            title: opt_str(a, "title"),
+            read_only_hint: opt_bool(a, "readOnlyHint"),
+            destructive_hint: opt_bool(a, "destructiveHint"),
+            idempotent_hint: opt_bool(a, "idempotentHint"),
+            open_world_hint: opt_bool(a, "openWorldHint"),
+        }),
+        .None => .None,
+    }
+    let schema = opt_raw(node, "inputSchema") ?? fail Error.invalid_params("missing required field 'inputSchema'")
+    Tool {
+        name: require_str(node, "name")?,
+        title: opt_str(node, "title"),
+        description: opt_str(node, "description"),
+        input_schema_json: schema,
+        output_schema_json: opt_raw(node, "outputSchema"),
+        annotations,
+        icons: decode_icons(node),
+        meta_json: opt_raw(node, "_meta"),
+    }
+}
+
+/// Decodes a `tools/call` result. Fails on content types this SDK does not know, so a caller
+/// never mistakes a partial answer for a whole one.
+pub fn decode_call_tool_result(json: str) -> CallToolResult fails { Error } {
+    let doc = parse_doc(json)?
+    let root = doc.root()
+    require_object(root, "tools/call result")?
+    let content: Vec<ContentBlock> = []
+    if root.get("content") is .Some(list) {
+        if !list.is_array() {
+            fail Error.invalid_params("field 'content' must be an array")
+        }
+        let it = list.elems()
+        loop {
+            match it.next(list) {
+                .Some(n) => content.push(decode_content_block(n)?),
+                .None => break,
+            }
+        }
+    }
+    CallToolResult {
+        content,
+        structured_content_json: opt_raw(root, "structuredContent"),
+        is_error: opt_bool(root, "isError") ?? false,
+        meta_json: opt_raw(root, "_meta"),
+    }
+}
+
+priv fn decode_content_block(node: std.json.DocNode) -> ContentBlock fails { Error } {
+    require_object(node, "content block")?
+    let kind = require_str(node, "type")?
+    let meta_json = opt_raw(node, "_meta")
+    if kind == "text" {
+        return ContentBlock.Text { text: require_str(node, "text")?, meta_json }
+    }
+    if kind == "image" {
+        return ContentBlock.Image { data: require_str(node, "data")?, mime_type: require_str(node, "mimeType")?, meta_json }
+    }
+    if kind == "audio" {
+        return ContentBlock.Audio { data: require_str(node, "data")?, mime_type: require_str(node, "mimeType")?, meta_json }
+    }
+    if kind == "resource_link" {
+        return ContentBlock.ResourceLink {
+            uri: require_str(node, "uri")?,
+            name: require_str(node, "name")?,
+            title: opt_str(node, "title"),
+            description: opt_str(node, "description"),
+            mime_type: opt_str(node, "mimeType"),
+            size: opt_u64(node, "size"),
+            meta_json,
+        }
+    }
+    if kind == "resource" {
+        let res = node.get("resource") ?? fail Error.invalid_params("missing required field 'resource'")
+        let uri = require_str(res, "uri")?
+        let mime_type = opt_str(res, "mimeType")
+        let resource = match opt_str(res, "text") {
+            .Some(text) => ResourceContent.Text { uri, mime_type, text, meta_json: opt_raw(res, "_meta") },
+            .None => ResourceContent.Blob { uri, mime_type, blob: require_str(res, "blob")?, meta_json: opt_raw(res, "_meta") },
+        }
+        return ContentBlock.EmbeddedResource { resource, meta_json }
+    }
+    fail Error.invalid_params("unknown content type '$kind'")
+}
+
+/// Encodes a JSON-RPC request.
+pub fn encode_client_request(id: jsonrpc.Id, method: str, params_json: Option<str>) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_request_raw_into(id, method, params_json, mut out) catch {
+        jsonrpc.Error { message, .. } => fail Error.invalid_params(message),
+    }
+    out.to_str() catch { std.Malformed { .. } => fail Error.internal_error("request is not valid UTF-8") }
+}
+
+/// Encodes a JSON-RPC notification. Params that are not a JSON object or array are left out.
+pub fn encode_client_notification(method: str, params_json: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_notification_raw_into(method, params_json, mut out) catch {
+        jsonrpc.Error { .. } => jsonrpc.encode_notification_no_params_into(method, mut out),
+    }
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Encodes the params of `notifications/cancelled`.
+pub fn encode_cancelled_params(id: jsonrpc.Id, reason: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("requestId")
+    match id {
+        .Int { value } => w.i64(value),
+        .Str { value } => w.str(value),
+        .Null => w.null(),
+    }
+    w.field_str("reason", reason)
+    w.end_object()
+    w.finish()
+}
+
+/// Encodes a JSON-RPC success response carrying a raw JSON result.
+pub fn encode_response(id: jsonrpc.Id, result_json: str) -> str { encode_rpc_ok(id, result_json) }
+
+/// Encodes a JSON-RPC error response.
+pub fn encode_error_response(id: jsonrpc.Id, error: Error) -> str { encode_rpc_err(id, error.to_rpc_error()) }
+
+/// Answers a request a server sent to a client that offers no client features: `ping` succeeds
+/// and everything else is refused.
+pub fn answer_server_request(request: jsonrpc.Request) -> str {
+    if request.method == METHOD_PING {
+        return encode_response(request.id, encode_empty_object())
+    }
+    encode_error_response(request.id, Error.method_not_found(request.method))
+}

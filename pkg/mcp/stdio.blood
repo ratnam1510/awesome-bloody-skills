@@ -11,6 +11,9 @@ pub const DEFAULT_MAX_STDIO_FRAME_BYTES: u64 = 16_777_216u64
 pub struct StdioFramer {
     priv buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv max_frame_bytes: u64 = DEFAULT_MAX_STDIO_FRAME_BYTES,
+    /// Leading bytes of `buf` known to hold no newline, so a long frame isn't searched again on
+    /// every push.
+    priv scanned: u64 = 0u64,
 }
 
 pub fn StdioFramer.new() -> StdioFramer {
@@ -36,7 +39,7 @@ pub fn StdioFramer.push(mut f: StdioFramer, chunk: [u8]) fails { Error } {
 pub fn StdioFramer.next_frame(mut f: StdioFramer) -> Option<str> fails { Error } {
     loop {
         let view = f.buf.view_of()
-        let nl_pos: Option<u64> = for i in 0..view.len() {
+        let nl_pos: Option<u64> = for i in f.scanned..view.len() {
             if view[i] == 10u8 { // '\n'
                 break Option.Some(i)
             }
@@ -44,8 +47,12 @@ pub fn StdioFramer.next_frame(mut f: StdioFramer) -> Option<str> fails { Error }
             Option.None
         }
         let end = match nl_pos {
-            .Some(pos) => pos,
+            .Some(pos) => {
+                f.scanned = 0u64
+                pos
+            }
             .None => {
+                f.scanned = view.len()
                 if view.len() > f.max_frame_bytes {
                     fail Error.invalid_request("stdio frame exceeded max_frame_bytes")
                 }
@@ -82,6 +89,7 @@ pub fn StdioFramer.next_frame(mut f: StdioFramer) -> Option<str> fails { Error }
 
 /// Flushes any remaining non-empty trailing frame on EOF (when stdin closes without `\n`).
 pub fn StdioFramer.finish(mut f: StdioFramer) -> Option<str> fails { Error } {
+    f.scanned = 0u64
     let view = f.buf.view_of()
     if view.is_empty() {
         return .None

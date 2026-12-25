@@ -1,0 +1,12 @@
+/// MCP gateway: puts many Model Context Protocol servers behind one, with tool allowlists, rate limits and a call log.
+Package {
+    name: "mcp_gateway"
+    version: "0.1.0"
+    caps: [.Stdio, .Process, .Env, .Clock, .Fs]
+    test_caps: [.Stdio, .Process, .Env, .Clock, .Fs]
+    deps: [
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", caps: [] }
+        Dep { name: "mcp_client", caps: [.Process, .Env, .Clock] }
+    ]
+}

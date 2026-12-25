@@ -1,7 +1,8 @@
+/// Runs an `mcp` server on stdin and stdout.
 Package {
     name: "mcp_stdio"
     version: "0.1.0"
     caps: [.Stdio]
     test_caps: [.Stdio]
-    deps: [Dep { name: "mcp", source: .Path { path: "../mcp" }, caps: [] }]
+    deps: [Dep { name: "mcp", caps: [] }]
 }

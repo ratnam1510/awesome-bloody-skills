@@ -1,0 +1,175 @@
+namespace mcp_gateway;
+
+priv fn spec(name: str) -> ServerSpec { ServerSpec { name: name.clone(), command: "x" } }
+
+priv fn hello() -> str {
+    mcp.encode_initialize_result(mcp.InitializeResult {
+        protocol_version: mcp.PROTOCOL_VERSION_2025_06_18,
+        capabilities: mcp.ServerCapabilities { tools: .Some(mcp.ListChangedCap { list_changed: true }) },
+        server_info: mcp.Implementation.new("s", "1"),
+    })
+}
+
+priv fn ok(id: i64, result: str) -> str { mcp.encode_response(jsonrpc.Id.Int { value: id }, result) }
+
+/// A gateway whose servers all offer tools `read` and `write`. The next request to a server has ID
+/// `2 * servers + 1`.
+priv fn ready(specs: [ServerSpec]) -> Gateway {
+    let g = Gateway.new(specs, mcp.Implementation.new("gw", "1"))
+    let _ = g.start(0u64)
+    let n = specs.len()
+    for i in 0u64..n {
+        let _ = g.on_server(i, ok(i.to_i64() + 1i64, hello()), 0u64)
+        let tools = "{\"tools\":[{\"name\":\"read\",\"x\":[1.0,\"\\n\"]},{\"name\":\"write\"}]}"
+        let _ = g.on_server(i, ok((n + i).to_i64() + 1i64, tools), 0u64)
+    }
+    g
+}
+
+priv fn call(id: u64, tool: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":{\"n\":1.50,\"id\":123456789012345678901,\"s\":\"\\u00e9 \\\"q\\\"\"},\"_meta\":{\"progressToken\":7}}}"
+}
+
+priv fn to_client(actions: [Action]) -> str {
+    let out: Vec<str> = []
+    for a in actions { if a is .ToClient { message } { out.push(message.clone()) } }
+    std.text.join(out, "\n")
+}
+
+priv fn to_server(actions: [Action], want: u64) -> str {
+    let out: Vec<str> = []
+    for a in actions { if a is .ToServer { server, message } { if server == want { out.push(message.clone()) } } }
+    std.text.join(out, "\n")
+}
+
+priv fn outcomes(actions: [Action]) -> Vec<Outcome> {
+    let out: Vec<Outcome> = []
+    for a in actions { if a is .Log { record } { out.push(record.outcome) } }
+    out
+}
+
+priv const LIST: str = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}"
+
+test "tools of all servers are listed under their server's name, otherwise untouched" {
+    let g = ready([spec("a"), spec("b")])
+    let got = to_client(g.on_client(LIST, 0u64))
+    assert got == "{\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[{\"name\":\"a__read\",\"x\":[1.0,\"\\n\"]},{\"name\":\"a__write\"},{\"name\":\"b__read\",\"x\":[1.0,\"\\n\"]},{\"name\":\"b__write\"}]},\"id\":9}"
+}
+
+test "a listing waits for every server and goes ahead without those that fail" {
+    let g = Gateway.new([spec("a"), spec("b")], mcp.Implementation.new("gw", "1"))
+    let _ = g.start(0u64)
+    assert g.on_client(LIST, 0u64).is_empty()
+    let _ = g.on_server(0u64, ok(1i64, hello()), 0u64)
+    assert to_client(g.on_server(0u64, ok(3i64, "{\"tools\":[{\"name\":\"t\"}]}"), 0u64)) == ""
+    assert to_client(g.tick(START_TIMEOUT_MS)).contains("[{\"name\":\"a__t\"}]")
+}
+
+test "listings follow pages and changes made during a listing are not lost" {
+    let g = Gateway.new([spec("a")], mcp.Implementation.new("gw", "1"))
+    let _ = g.start(0u64)
+    let _ = g.on_server(0u64, ok(1i64, hello()), 0u64)
+    let page = g.on_server(0u64, ok(2i64, "{\"tools\":[{\"name\":\"t\"}],\"nextCursor\":\"c\"}"), 0u64)
+    assert to_server(page, 0u64).contains("{\"cursor\":\"c\"}")
+    let _ = g.on_client("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", 0u64)
+    assert g.on_server(0u64, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}", 0u64).is_empty()
+    let again = g.on_server(0u64, ok(3i64, "{\"tools\":[{\"name\":\"u\"}]}"), 0u64)
+    assert to_server(again, 0u64).contains("tools/list")
+    assert to_client(g.on_client(LIST, 0u64)).contains("[{\"name\":\"a__t\"},{\"name\":\"a__u\"}]")
+    assert to_client(g.on_server(0u64, ok(4i64, "{\"tools\":[]}"), 0u64)).contains("list_changed")
+    assert to_client(g.on_client(LIST, 0u64)).contains("\"tools\":[]")
+}
+
+test "calls overlap, finish in any order and pass through unchanged" {
+    let g = ready([spec("a"), spec("b")])
+    let first = g.on_client(call(1u64, "a__read"), 10u64)
+    assert to_server(first, 0u64) == "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"n\":1.50,\"id\":123456789012345678901,\"s\":\"\\u00e9 \\\"q\\\"\"},\"_meta\":{\"progressToken\":7}},\"id\":5}"
+    let _ = g.on_client(call(2u64, "b__write"), 10u64)
+    let late = g.on_server(1u64, ok(6i64, "{\"content\":[],\"extra\":1.0}"), 25u64)
+    assert to_client(late) == "{\"jsonrpc\":\"2.0\",\"result\":{\"content\":[],\"extra\":1.0},\"id\":2}"
+    assert late.contains(Action.Log { record: CallRecord { server: "b", tool: "write", outcome: .Ok, duration_ms: 15u64 } })
+    assert outcomes(g.on_server(0u64, ok(5i64, "{\"content\":[],\"isError\":true}"), 30u64)) == [Outcome.ToolError]
+    assert !g.is_busy()
+}
+
+test "a server cannot answer for another one" {
+    let g = ready([spec("a"), spec("b")])
+    let _ = g.on_client(call(1u64, "a__read"), 0u64)
+    assert g.on_server(1u64, ok(5i64, "{\"content\":[]}"), 0u64).is_empty()
+    assert g.is_busy()
+}
+
+test "tools outside the policy are neither listed nor forwarded" {
+    let a = ServerSpec { allow: .Some(["re*", "write"]), deny: ["write"], ..spec("a") }
+    let g = ready([a])
+    let listed = to_client(g.on_client(LIST, 0u64))
+    assert listed.contains("a__read") && !listed.contains("a__write")
+    let denied = g.on_client(call(1u64, "a__write"), 0u64)
+    assert outcomes(denied) == [Outcome.Denied]
+    assert to_server(denied, 0u64) == ""
+    assert to_client(denied).contains("not permitted")
+    // A second name must not get past the check on the first.
+    let twice = g.on_client("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a__read\",\"name\":\"a__write\"}}", 0u64)
+    assert to_server(twice, 0u64) == ""
+}
+
+test "the rate limit holds over any minute" {
+    let g = ready([ServerSpec { calls_per_minute: .Some(2u64), ..spec("a") }])
+    assert to_server(g.on_client(call(1u64, "a__read"), 0u64), 0u64) != ""
+    assert to_server(g.on_client(call(2u64, "a__read"), 50_000u64), 0u64) != ""
+    let third = g.on_client(call(3u64, "a__read"), 59_999u64)
+    assert outcomes(third) == [Outcome.RateLimited]
+    assert to_client(third).contains("\"isError\":true")
+    assert to_server(g.on_client(call(4u64, "a__read"), 60_000u64), 0u64) != ""
+    assert outcomes(g.on_client(call(5u64, "a__read"), 60_001u64)) == [Outcome.RateLimited]
+}
+
+test "slow and cancelled calls are cancelled at the server" {
+    let g = ready([ServerSpec { timeout_ms: 100u64, ..spec("a") }])
+    let _ = g.on_client(call(1u64, "a__read"), 0u64)
+    assert g.tick(99u64).is_empty()
+    let late = g.tick(100u64)
+    assert outcomes(late) == [Outcome.TimedOut]
+    assert to_server(late, 0u64).contains("\"requestId\":3")
+    assert to_client(late).contains("did not answer within 100 ms")
+    assert g.on_server(0u64, ok(3i64, "{\"content\":[]}"), 101u64).is_empty()
+
+    let _ = g.on_client(call(2u64, "a__read"), 200u64)
+    let cancelled = g.on_client("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":2}}", 210u64)
+    assert outcomes(cancelled) == [Outcome.Cancelled]
+    assert to_server(cancelled, 0u64).contains("\"requestId\":4")
+    assert to_client(cancelled) == ""
+    assert !g.is_busy()
+}
+
+test "when a server dies its calls end and the others go on" {
+    let g = ready([spec("a"), spec("b")])
+    let _ = g.on_client("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", 0u64)
+    let _ = g.on_client(call(1u64, "a__read"), 0u64)
+    let _ = g.on_client(call(2u64, "b__read"), 0u64)
+    let gone = g.on_server_gone(0u64, "it exited", 5u64)
+    assert outcomes(gone) == [Outcome.Unavailable]
+    assert gone.contains(Action.Stop { server: 0u64, reason: "it exited" })
+    assert to_client(gone).contains("\"id\":1") && to_client(gone).contains("list_changed")
+    assert g.is_busy()
+    assert g.on_server_gone(0u64, "again", 5u64).is_empty()
+    assert outcomes(g.on_client(call(3u64, "a__read"), 6u64)) == [Outcome.Unavailable]
+    assert outcomes(g.on_server(1u64, ok(6i64, "{\"content\":[]}"), 7u64)) == [Outcome.Ok]
+}
+
+test "progress reaches the client, pings are answered and noise is ignored" {
+    let g = ready([spec("a")])
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":7,\"progress\":0.5}}"
+    assert to_client(g.on_server(0u64, note, 0u64)) == note
+    assert to_server(g.on_server(0u64, "{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\"}", 0u64), 0u64).contains("\"result\":{}")
+    assert to_server(g.on_server(0u64, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sampling/createMessage\"}", 0u64), 0u64).contains("-32601")
+    assert g.on_server(0u64, "Server listening...", 0u64).is_empty()
+}
+
+test "the handshake agrees on a revision without batches" {
+    let g = ready([spec("a")])
+    let ask = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}"
+    assert to_client(g.on_client(ask, 0u64)).contains("\"protocolVersion\":\"2025-11-25\"")
+    assert to_client(g.on_client("nonsense", 0u64)).contains("-32700")
+    assert to_client(g.on_client("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/list\"}", 0u64)).contains("-32601")
+}

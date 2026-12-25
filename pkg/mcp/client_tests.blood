@@ -1,0 +1,57 @@
+namespace mcp;
+
+test "initialize params and result round-trip through the server codecs" {
+    let sent = encode_initialize_params(InitializeParams {
+        protocol_version: PROTOCOL_VERSION_2025_11_25,
+        capabilities: ClientCapabilities.default(),
+        client_info: Implementation.new("c", "1"),
+    })
+    let got = decode_initialize_params(sent)?
+    assert got.protocol_version == PROTOCOL_VERSION_2025_11_25
+    assert got.client_info.name == "c"
+
+    let answer = encode_initialize_result(InitializeResult {
+        protocol_version: PROTOCOL_VERSION_2025_06_18,
+        capabilities: ServerCapabilities { tools: .Some(ListChangedCap { list_changed: true }) },
+        server_info: Implementation.new("s", "2"),
+        instructions: .Some("be kind"),
+    })
+    let res = decode_initialize_result(answer)?
+    assert res.protocol_version == PROTOCOL_VERSION_2025_06_18
+    assert res.server_info.name == "s"
+    assert res.instructions == .Some("be kind")
+    assert res.capabilities.tools == .Some(ListChangedCap { list_changed: true })
+    assert res.capabilities.prompts.is_none()
+}
+
+test "tools list result keeps schema and cursor" {
+    let tool = Tool.new("echo", "Echo").with_input_schema("{\"type\":\"object\"}")
+    let page = decode_tools_list_result(encode_tools_list_result([tool], .Some("next")))?
+    assert page.items.len() == 1
+    assert page.items[0].name == "echo"
+    assert page.items[0].input_schema_json == "{\"type\":\"object\"}"
+    assert page.next_cursor == .Some("next")
+}
+
+test "tool result decodes every content type and refuses unknown ones" {
+    let res = CallToolResult {
+        content: [
+            ContentBlock.text("hi"),
+            ContentBlock.image("AA==", "image/png"),
+            ContentBlock.audio("AA==", "audio/wav"),
+            ContentBlock.resource_link("mem://a", "a"),
+            ContentBlock.embedded_resource(ResourceContent.text("mem://b", "body", .None)),
+        ],
+        structured_content_json: .Some("{\"n\":1}"),
+        is_error: true,
+    }
+    assert decode_call_tool_result(encode_call_tool_result(res))? == res
+    let refused = try decode_call_tool_result("{\"content\":[{\"type\":\"hologram\"}]}")
+    assert refused.is_err()
+}
+
+test "tool arguments must be a JSON object" {
+    assert encode_call_tool_params("t", "{\"a\":1}")? == "{\"name\":\"t\",\"arguments\":{\"a\":1}}"
+    assert (try encode_call_tool_params("t", "[1]")).is_err()
+    assert (try encode_call_tool_params("t", "{oops")).is_err()
+}

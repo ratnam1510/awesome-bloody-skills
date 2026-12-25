@@ -1,0 +1,11 @@
+/// MCP client: starts a Model Context Protocol server as a child process, lists its tools and calls them.
+Package {
+    name: "mcp_client"
+    version: "0.1.0"
+    caps: [.Process, .Env, .Clock]
+    test_caps: [.Process, .Env, .Clock]
+    deps: [
+        Dep { name: "jsonrpc", source: .Blood }
+        Dep { name: "mcp", caps: [] }
+    ]
+}
