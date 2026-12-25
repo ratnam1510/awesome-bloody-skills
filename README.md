@@ -28,9 +28,8 @@ blood pkg add github:ratnam1510/awesome-bloody-skills@main --path pkg/mcp
 blood pkg add github:ratnam1510/awesome-bloody-skills@main --path pkg/mcp_stdio
 # optional HTTP/1.1 + SSE adapter:
 blood pkg add github:ratnam1510/awesome-bloody-skills@main --path pkg/mcp_http
-# optional client and gateway:
-blood pkg add github:ratnam1510/awesome-bloody-skills@main --path pkg/mcp_client --caps .Process,.Env,.Clock
-blood pkg add github:ratnam1510/awesome-bloody-skills@main --path pkg/mcp_gateway --caps .Stdio,.Process,.Env,.Clock,.Fs
+# optional client:
+blood pkg add github:ratnam1510/awesome-bloody-skills@main --path pkg/mcp_client --caps Process,Env,Clock
 ```
 
 ## Quick start

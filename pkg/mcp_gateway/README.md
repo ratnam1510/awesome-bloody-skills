@@ -71,3 +71,13 @@ Tools appear as `server__tool`, for example `github__search_code`.
 ## As a library
 
 `Gateway` is the routing on its own, without I/O: feed it messages and the time, and carry out the `Action`s it returns. `serve` runs it on stdin and stdout.
+
+Add this to your `package.blood` first, since the gateway passes access on to `mcp_client`:
+
+```blood
+grants: [Grant { via: ["mcp_gateway", "mcp_client"], caps: [.Clock, .Env, .Process] }]
+```
+
+```sh
+blood pkg add github:ratnam1510/awesome-bloody-skills@main --path pkg/mcp_gateway --caps Stdio,Process,Env,Clock,Fs
+```
