@@ -1,0 +1,13 @@
+/// `blood_infer`: Pure-Blood, zero-`unsafe`, zero-FFI LLM inference engine (`caps: []`).
+///
+/// Supports both **SafeTensors** (`F32`, `F16`, `BF16`) and **GGUF v2/v3** (`F32`, `F16`,
+/// `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K`) with zero-copy tensor indexing, hardware SIMD
+/// (`std.simd.i8x16.sdot`, `f16x8`, `f32x8`), fused quantized dot products, and broad decoder
+/// architecture coverage (Llama, Qwen2/3, Mistral/Mistral3, Gemma/Gemma2/Gemma3, Phi-2/3,
+/// Mixtral/Qwen2-MoE/Qwen3-MoE, OLMo2, Granite, StarCoder2, InternLM2, SmolLM3, Yi, DeepSeek).
+namespace blood_infer;
+
+/// Returns the library version string.
+pub fn version() -> str {
+    "0.1.0"
+}

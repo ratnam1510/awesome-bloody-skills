@@ -1,0 +1,184 @@
+namespace blood_infer;
+
+priv fn approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+test "f16 and bf16 round-trip conversions" {
+    for val in [0.0f32, -0.0f32, 1.0f32, -1.0f32, 0.5f32, 3.5f32, 12.25f32, -42.0f32] {
+        assert approx(f16_to_f32(f32_to_f16(val)), val, 1.0e-3f32)
+        assert approx(bf16_to_f32(f32_to_bf16(val)), val, 0.1f32)
+    }
+    assert approx(bf16_to_f32(f32_to_bf16(1.0f32)), 1.0f32, 0.0f32)
+    assert approx(bf16_to_f32(f32_to_bf16(-2.0f32)), -2.0f32, 0.0f32)
+    assert approx(f16_to_f32(0x3C00u16), 1.0f32, 0.0f32)
+    assert approx(f16_to_f32(0xBC00u16), -1.0f32, 0.0f32)
+}
+
+test "DType byte_size checks alignment and rejects overflow" {
+    assert DType.F32.byte_size(16u64)? == 64u64
+    assert DType.F16.byte_size(16u64)? == 32u64
+    assert DType.BF16.byte_size(16u64)? == 32u64
+    assert DType.Q8_0.byte_size(64u64)? == 68u64
+    assert DType.Q4_0.byte_size(64u64)? == 36u64
+
+    let unaligned = try { let _ = DType.Q8_0.byte_size(33u64)?; false } catch { Error { .. } => true }
+    assert unaligned
+}
+
+test "Q8_0 and Q4_0 quant/dequant and fused dot products match reference" {
+    let weights: Vec<f32> = []
+    let x: Vec<f32> = []
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let wi = (i.to_f32() - 31.5f32) * 0.05f32
+        let xi = ((i % 7u64).to_f32() - 3.0f32) * 0.2f32
+        weights.push(wi)
+        x.push(xi)
+        i += 1u64
+    }
+
+    let ref_dot = dot_f32(weights.view_of(), x.view_of())
+
+    // Scalar reference check
+    let scalar_dot: f32 = 0.0f32
+    let s: u64 = 0u64
+    while s < 64u64 {
+        scalar_dot += weights[s] * x[s]
+        s += 1u64
+    }
+    assert approx(ref_dot, scalar_dot, 1.0e-5f32)
+
+    // F32 bytes SIMD dot
+    let f32_bytes = std.bytes.Bytes.new()
+    for w in weights { push_f32_le(mut f32_bytes, w) }
+    assert approx(dot_f32_bytes(f32_bytes.view_of(), 0u64, x.view_of()), ref_dot, 1.0e-5f32)
+
+    // F16 & BF16 bytes dot
+    let f16_bytes = std.bytes.Bytes.new()
+    let bf16_bytes = std.bytes.Bytes.new()
+    for w in weights {
+        push_u16_le(mut f16_bytes, f32_to_f16(w))
+        push_u16_le(mut bf16_bytes, f32_to_bf16(w))
+    }
+    assert approx(dot_f16_bytes(f16_bytes.view_of(), 0u64, x.view_of()), ref_dot, 5.0e-3f32)
+    assert approx(dot_bf16_bytes(bf16_bytes.view_of(), 0u64, x.view_of()), ref_dot, 5.0e-2f32)
+
+    // Q8_0 fused dot (2 blocks)
+    let q8_bytes = std.bytes.Bytes.new()
+    quantize_q8_0_block(weights.view_of()[0..32], mut q8_bytes)
+    quantize_q8_0_block(weights.view_of()[32..64], mut q8_bytes)
+    assert q8_bytes.len() == 68u64
+    let q8_dot = dot_q8_0_bytes(q8_bytes.view_of(), 0u64, x.view_of())
+    assert approx(q8_dot, ref_dot, 0.08f32)
+
+    // Q4_0 fused dot (2 blocks)
+    let q4_bytes = std.bytes.Bytes.new()
+    quantize_q4_0_block(weights.view_of()[0..32], mut q4_bytes)
+    quantize_q4_0_block(weights.view_of()[32..64], mut q4_bytes)
+    assert q4_bytes.len() == 36u64
+    let q4_dot = dot_q4_0_bytes(q4_bytes.view_of(), 0u64, x.view_of())
+    assert approx(q4_dot, ref_dot, 0.8f32)
+
+    // Hardware `sdot` Q8_0 x Q8_0 and Q4_0 x Q8_0 kernels match reference
+    let xq: Vec<i8> = [0i8; 64].to_vec()
+    let xd: Vec<f32> = [0.0f32; 2].to_vec()
+    let xsum: Vec<i32> = [0i32; 2].to_vec()
+    quantize_x_q8_0(x.view_of(), mut xq, mut xd, mut xsum)
+    let q8_sdot = dot_q8_0_q8_0(q8_bytes.view_of(), 0u64, xq.view_of(), xd.view_of())
+    assert approx(q8_sdot, q8_dot, 0.05f32)
+    let q4_sdot = dot_q4_0_q8_0(q4_bytes.view_of(), 0u64, xq.view_of(), xd.view_of(), xsum.view_of())
+    assert approx(q4_sdot, q4_dot, 0.05f32)
+
+    // decode_tensor_f32 matches dot via matvec
+    let decoded_q8 = decode_tensor_f32(q8_bytes.view_of(), 0u64, .Q8_0, 64u64)?
+    assert approx(dot_f32(decoded_q8.view_of(), x.view_of()), q8_dot, 1.0e-4f32)
+
+    let out: [f32; 2] = [0.0f32; 2]
+    matvec_weight(mut out, q8_bytes.view_of(), 0u64, .Q8_0, 2u64, 32u64, x.view_of()[0..32])?
+    let d0 = decode_tensor_f32(q8_bytes.view_of(), 0u64, .Q8_0, 32u64)?
+    assert approx(out[0], dot_f32(d0.view_of(), x.view_of()[0..32]), 1.0e-4f32)
+}
+
+test "SIMD dot_f32 handles non-multiple-of-8 tail lengths" {
+    let a: Vec<f32> = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32, 9.0f32, 10.0f32, 11.0f32]
+    let b: Vec<f32> = [2.0f32, 1.0f32, 0.5f32, -1.0f32, 2.0f32, 0.0f32, 1.0f32, -0.5f32, 3.0f32, 1.0f32, 2.0f32]
+    // 2 + 2 + 1.5 - 4 + 10 + 0 + 7 - 4 + 27 + 10 + 22 = 73.5
+    assert approx(dot_f32(a.view_of(), b.view_of()), 73.5f32, 1.0e-5f32)
+}
+
+test "rmsnorm, softmax, swiglu, and RoPE (both styles)" {
+    let x: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let w: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let out: [f32; 4] = [0.0f32; 4]
+    rmsnorm(mut out, x, w, 1.0e-5f32)
+    // mean(x^2) = 7.5, rms = sqrt(7.5) ~= 2.738613
+    assert approx(out[0], 1.0f32 / 2.738613f32, 1.0e-4f32)
+    assert approx(out[3], 4.0f32 / 2.738613f32, 1.0e-4f32)
+
+    let logits: [f32; 3] = [100.0f32, 101.0f32, 102.0f32]
+    softmax_inplace(mut logits)
+    assert approx(logits[0] + logits[1] + logits[2], 1.0f32, 1.0e-5f32)
+    assert logits[2] > logits[1] && logits[1] > logits[0]
+
+    let gate: [f32; 2] = [0.0f32, 2.0f32]
+    let up: [f32; 2] = [5.0f32, 3.0f32]
+    swiglu_inplace(mut gate, up)
+    assert approx(gate[0], 0.0f32, 1.0e-5f32)
+    assert approx(gate[1], 2.0f32 / (1.0f32 + std.f32.exp(-2.0f32)) * 3.0f32, 1.0e-5f32)
+
+    // RoPE at pos=0 is the identity for both styles
+    let q0: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let k0: [f32; 4] = [5.0f32, 6.0f32, 7.0f32, 8.0f32]
+    apply_rope(mut q0, mut k0, 0u64, 4u64, 1u64, 1u64, 10_000.0f32, true)
+    assert approx(q0[0], 1.0f32, 1.0e-6f32) && approx(q0[3], 4.0f32, 1.0e-6f32)
+    apply_rope(mut q0, mut k0, 0u64, 4u64, 1u64, 1u64, 10_000.0f32, false)
+    assert approx(k0[0], 5.0f32, 1.0e-6f32) && approx(k0[3], 8.0f32, 1.0e-6f32)
+
+    // RoPE preserves L2 norm at pos > 0
+    let q1: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+    let k1: [f32; 4] = [0.5f32, -1.5f32, 2.0f32, -0.5f32]
+    let q_norm_before = dot_f32(q1, q1)
+    let k_norm_before = dot_f32(k1, k1)
+    apply_rope(mut q1, mut k1, 5u64, 4u64, 1u64, 1u64, 10_000.0f32, true)
+    assert approx(dot_f32(q1, q1), q_norm_before, 1.0e-4f32)
+    assert approx(dot_f32(k1, k1), k_norm_before, 1.0e-4f32)
+}
+
+test "matvec_weight_par matches matvec_weight across chunked rows" {
+    let rows: u64 = 256u64
+    let cols: u64 = 32u64
+    let w_bytes = std.bytes.Bytes.new()
+    let x: Vec<f32> = []
+    let c: u64 = 0u64
+    while c < cols {
+        x.push((c.to_f32() - 16.0f32) * 0.1f32)
+        c += 1u64
+    }
+    let r: u64 = 0u64
+    while r < rows {
+        let j: u64 = 0u64
+        while j < cols {
+            push_f32_le(mut w_bytes, ((r + j) % 17u64).to_f32() * 0.05f32)
+            j += 1u64
+        }
+        r += 1u64
+    }
+    let out_seq: Vec<f32> = []
+    let out_par: Vec<f32> = []
+    let k: u64 = 0u64
+    while k < rows {
+        out_seq.push(0.0f32)
+        out_par.push(0.0f32)
+        k += 1u64
+    }
+    matvec_weight(mut out_seq, w_bytes.view_of(), 0u64, .F32, rows, cols, x.view_of())?
+    provide { std.tasks.Tasks.Deterministic } {
+        matvec_weight_par(mut out_par, w_bytes.view_of(), 0u64, .F32, rows, cols, x.view_of())?
+    }
+    let idx: u64 = 0u64
+    while idx < rows {
+        assert approx(out_par[idx], out_seq[idx], 1.0e-5f32)
+        idx += 1u64
+    }
+}

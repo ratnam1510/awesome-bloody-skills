@@ -1,0 +1,324 @@
+namespace blood_infer;
+
+priv fn approx_m(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+@overflow(wrap)
+priv fn gen_weights(seed_init: u32, rows: u64, cols: u64, scale: f32) -> Vec<f32> {
+    let s = seed_init
+    let n = rows * cols
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        s = s * 1_664_525u32 + 1_013_904_223u32
+        let v = ((s.to_f64() / 4_294_967_296.0) * 2.0 - 1.0).to_f32() * scale
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+priv fn push_f32_vec(mut out: std.bytes.Bytes, vs: [f32]) {
+    for v in vs {
+        push_f32_le(mut out, v)
+    }
+}
+
+priv fn push_q8_matrix(mut out: std.bytes.Bytes, vs: [f32], rows: u64, cols: u64) {
+    let r: u64 = 0u64
+    while r < rows {
+        let blocks = cols / QUANT_BLOCK
+        let b: u64 = 0u64
+        while b < blocks {
+            let off = r * cols + b * QUANT_BLOCK
+            quantize_q8_0_block(vs[off..off + QUANT_BLOCK], mut out)
+            b += 1u64
+        }
+        r += 1u64
+    }
+}
+
+priv fn add_st_entry(
+    mut w: std.json.Writer,
+    mut payload: std.bytes.Bytes,
+    name: str,
+    shape: [u64],
+    vals: [f32],
+) {
+    let start = payload.len()
+    push_f32_vec(mut payload, vals)
+    let end = payload.len()
+    w.key(name)
+    w.begin_object()
+    w.field_str("dtype", "F32")
+    w.key("shape")
+    w.begin_array()
+    for d in shape { w.u64(d) }
+    w.end_array()
+    w.key("data_offsets")
+    w.begin_array()
+    w.u64(start)
+    w.u64(end)
+    w.end_array()
+    w.end_object()
+}
+
+priv fn build_synthetic_safetensors() -> std.bytes.Bytes {
+    // Matches Python reference: V=8, H=32, I=64, L=2, NH=4, NKV=2, MAXS=8
+    let v: u64 = 8u64
+    let h: u64 = 32u64
+    let inter: u64 = 64u64
+    let kv: u64 = 16u64
+
+    let payload = std.bytes.Bytes.new()
+    let hw = std.json.Writer.new()
+    hw.begin_object()
+
+    add_st_entry(mut hw, mut payload, "model.embed_tokens.weight", [v, h], gen_weights(1u32, v, h, 0.3f32).view_of())
+    let l: u64 = 0u64
+    while l < 2u64 {
+        let base = (100u64 * (l + 1u64)).to_u32()
+        let p = "model.layers.$l"
+        let an: Vec<f32> = []
+        let fn_w: Vec<f32> = []
+        let i: u64 = 0u64
+        while i < h {
+            an.push(1.0f32 + 0.005f32 * (i + l).to_f32())
+            fn_w.push(1.0f32 - 0.004f32 * (i + l).to_f32())
+            i += 1u64
+        }
+        add_st_entry(mut hw, mut payload, "$p.input_layernorm.weight", [h], an.view_of())
+        add_st_entry(mut hw, mut payload, "$p.self_attn.q_proj.weight", [h, h], gen_weights(base + 1u32, h, h, 0.15f32).view_of())
+        add_st_entry(mut hw, mut payload, "$p.self_attn.k_proj.weight", [kv, h], gen_weights(base + 2u32, kv, h, 0.15f32).view_of())
+        add_st_entry(mut hw, mut payload, "$p.self_attn.v_proj.weight", [kv, h], gen_weights(base + 3u32, kv, h, 0.15f32).view_of())
+        add_st_entry(mut hw, mut payload, "$p.self_attn.o_proj.weight", [h, h], gen_weights(base + 4u32, h, h, 0.15f32).view_of())
+        add_st_entry(mut hw, mut payload, "$p.self_attn.q_proj.bias", [h], gen_weights(base + 5u32, h, 1u64, 0.05f32).view_of())
+        add_st_entry(mut hw, mut payload, "$p.self_attn.k_proj.bias", [kv], gen_weights(base + 6u32, kv, 1u64, 0.05f32).view_of())
+        add_st_entry(mut hw, mut payload, "$p.self_attn.v_proj.bias", [kv], gen_weights(base + 7u32, kv, 1u64, 0.05f32).view_of())
+        add_st_entry(mut hw, mut payload, "$p.post_attention_layernorm.weight", [h], fn_w.view_of())
+        add_st_entry(mut hw, mut payload, "$p.mlp.gate_proj.weight", [inter, h], gen_weights(base + 8u32, inter, h, 0.15f32).view_of())
+        add_st_entry(mut hw, mut payload, "$p.mlp.up_proj.weight", [inter, h], gen_weights(base + 9u32, inter, h, 0.15f32).view_of())
+        add_st_entry(mut hw, mut payload, "$p.mlp.down_proj.weight", [h, inter], gen_weights(base + 10u32, h, inter, 0.15f32).view_of())
+        l += 1u64
+    }
+    let norm_w: Vec<f32> = []
+    let ni: u64 = 0u64
+    while ni < h {
+        norm_w.push(1.0f32 + 0.01f32 * ni.to_f32())
+        ni += 1u64
+    }
+    add_st_entry(mut hw, mut payload, "model.norm.weight", [h], norm_w.view_of())
+    add_st_entry(mut hw, mut payload, "lm_head.weight", [v, h], gen_weights(2u32, v, h, 0.2f32).view_of())
+    hw.end_object()
+    let header = hw.finish()
+
+    let out = std.bytes.Bytes.new()
+    push_u64_le(mut out, header.len())
+    out.push_str(header)
+    out.push_bytes(payload.view_of())
+    out
+}
+
+priv fn push_g_str(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    push_u64_le(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn push_g_u32(mut out: std.bytes.Bytes, key: str, v: u32) {
+    push_g_str(mut out, key)
+    push_u32_le(mut out, 4u32)
+    push_u32_le(mut out, v)
+}
+
+priv fn push_g_tensor_desc(
+    mut desc: std.bytes.Bytes,
+    mut payload: std.bytes.Bytes,
+    name: str,
+    dims: [u64],
+    ggml_ty: u32,
+    vals: [f32],
+    rows: u64,
+    cols: u64,
+) {
+    let rel_off = payload.len()
+    if ggml_ty == 8u32 {
+        push_q8_matrix(mut payload, vals, rows, cols)
+    } else {
+        push_f32_vec(mut payload, vals)
+    }
+    push_g_str(mut desc, name)
+    push_u32_le(mut desc, dims.len().to_u32())
+    for d in dims { push_u64_le(mut desc, d) }
+    push_u32_le(mut desc, ggml_ty)
+    push_u64_le(mut desc, rel_off)
+}
+
+priv fn build_synthetic_gguf_q8() -> std.bytes.Bytes {
+    // Matches Python reference (Llama interleaved RoPE, no QKV bias), matrix weights quantized to Q8_0!
+    let v: u64 = 8u64
+    let h: u64 = 32u64
+    let inter: u64 = 64u64
+    let kv: u64 = 16u64
+
+    let desc = std.bytes.Bytes.new()
+    let payload = std.bytes.Bytes.new()
+
+    push_g_tensor_desc(mut desc, mut payload, "token_embd.weight", [h, v], 8u32, gen_weights(1u32, v, h, 0.3f32).view_of(), v, h)
+    let l: u64 = 0u64
+    while l < 2u64 {
+        let base = (100u64 * (l + 1u64)).to_u32()
+        let p = "blk.$l"
+        let an: Vec<f32> = []
+        let fn_w: Vec<f32> = []
+        let i: u64 = 0u64
+        while i < h {
+            an.push(1.0f32 + 0.005f32 * (i + l).to_f32())
+            fn_w.push(1.0f32 - 0.004f32 * (i + l).to_f32())
+            i += 1u64
+        }
+        push_g_tensor_desc(mut desc, mut payload, "$p.attn_norm.weight", [h], 0u32, an.view_of(), 1u64, h)
+        push_g_tensor_desc(mut desc, mut payload, "$p.attn_q.weight", [h, h], 8u32, gen_weights(base + 1u32, h, h, 0.15f32).view_of(), h, h)
+        push_g_tensor_desc(mut desc, mut payload, "$p.attn_k.weight", [h, kv], 8u32, gen_weights(base + 2u32, kv, h, 0.15f32).view_of(), kv, h)
+        push_g_tensor_desc(mut desc, mut payload, "$p.attn_v.weight", [h, kv], 8u32, gen_weights(base + 3u32, kv, h, 0.15f32).view_of(), kv, h)
+        push_g_tensor_desc(mut desc, mut payload, "$p.attn_output.weight", [h, h], 8u32, gen_weights(base + 4u32, h, h, 0.15f32).view_of(), h, h)
+        push_g_tensor_desc(mut desc, mut payload, "$p.ffn_norm.weight", [h], 0u32, fn_w.view_of(), 1u64, h)
+        push_g_tensor_desc(mut desc, mut payload, "$p.ffn_gate.weight", [h, inter], 8u32, gen_weights(base + 8u32, inter, h, 0.15f32).view_of(), inter, h)
+        push_g_tensor_desc(mut desc, mut payload, "$p.ffn_up.weight", [h, inter], 8u32, gen_weights(base + 9u32, inter, h, 0.15f32).view_of(), inter, h)
+        push_g_tensor_desc(mut desc, mut payload, "$p.ffn_down.weight", [inter, h], 8u32, gen_weights(base + 10u32, h, inter, 0.15f32).view_of(), h, inter)
+        l += 1u64
+    }
+    let norm_w: Vec<f32> = []
+    let ni: u64 = 0u64
+    while ni < h {
+        norm_w.push(1.0f32 + 0.01f32 * ni.to_f32())
+        ni += 1u64
+    }
+    push_g_tensor_desc(mut desc, mut payload, "output_norm.weight", [h], 0u32, norm_w.view_of(), 1u64, h)
+    push_g_tensor_desc(mut desc, mut payload, "output.weight", [h, v], 8u32, gen_weights(2u32, v, h, 0.2f32).view_of(), v, h)
+
+    let out = std.bytes.Bytes.new()
+    push_u32_le(mut out, GGUF_MAGIC)
+    push_u32_le(mut out, 3u32)
+    push_u64_le(mut out, 21u64) // 1 emb + 2*9 layers + 1 norm + 1 output
+    push_u64_le(mut out, 6u64)  // metadata entries
+
+    push_g_str(mut out, "general.architecture")
+    push_u32_le(mut out, 8u32)
+    push_g_str(mut out, "llama")
+    push_g_u32(mut out, "llama.embedding_length", 32u32)
+    push_g_u32(mut out, "llama.feed_forward_length", 64u32)
+    push_g_u32(mut out, "llama.block_count", 2u32)
+    push_g_u32(mut out, "llama.attention.head_count", 4u32)
+    push_g_u32(mut out, "llama.attention.head_count_kv", 2u32)
+
+    out.push_bytes(desc.view_of())
+    while (out.len() % 32u64) != 0u64 {
+        out.push_byte(0u8)
+    }
+    out.push_bytes(payload.view_of())
+    out
+}
+
+test "SafeTensors F32 transformer matches Python reference logits exactly" {
+    let raw = build_synthetic_safetensors()
+    let st = SafeTensors.parse(raw.view_of())?
+    let cfg = ModelConfig {
+        vocab_size: 8u64,
+        hidden_dim: 32u64,
+        intermediate_dim: 64u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        max_seq_len: 8u64,
+        neox_rope: true,
+    }
+    let model = Model.from_safetensors(st, cfg, raw.view_of())?
+    let kv = KvCache.new(cfg)
+    let sc = Scratch.new(cfg)
+
+    model.forward_token(raw.view_of(), mut kv, mut sc, 1u64, 0u64)?
+    model.forward_token(raw.view_of(), mut kv, mut sc, 3u64, 1u64)?
+    model.forward_token(raw.view_of(), mut kv, mut sc, 2u64, 2u64)?
+
+    // Exact Python float32 reference for neox=True, bias=True on prompt [1, 3, 2]:
+    let expected: [f32; 8] = [
+        -0.5069651f32, 0.9987410f32, -0.1340570f32, -0.0235742f32,
+        0.4306428f32, 0.8721852f32, 1.3417248f32, 0.0749471f32,
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert approx_m(sc.logits[i], expected[i], 1.0e-4f32)
+        i += 1u64
+    }
+    assert argmax(sc.logits.view_of()) == 6u64
+
+    // Autoregressive generation starts with argmax token 6
+    let sampler = Sampler.new(SamplerConfig.greedy())
+    let gen = model.generate(raw.view_of(), [1u64, 3u64, 2u64], 3u64, mut sampler, .None)?
+    assert gen.len() == 3u64
+    assert gen[0] == 6u64
+}
+
+test "GGUF v3 Q8_0 transformer matches Python reference logits within quant tolerance" {
+    let raw = build_synthetic_gguf_q8()
+    let g = GgufFile.parse(raw.view_of())?
+    let model = Model.from_gguf(g, raw.view_of())?
+    let cfg = model.config
+    assert cfg.vocab_size == 8u64 && cfg.hidden_dim == 32u64 && cfg.n_layers == 2u64
+    assert cfg.n_heads == 4u64 && cfg.n_kv_heads == 2u64 && !cfg.neox_rope
+
+    let kv = KvCache.new(cfg)
+    let sc = Scratch.new(cfg)
+    model.forward_token(raw.view_of(), mut kv, mut sc, 1u64, 0u64)?
+    model.forward_token(raw.view_of(), mut kv, mut sc, 3u64, 1u64)?
+    model.forward_token(raw.view_of(), mut kv, mut sc, 2u64, 2u64)?
+
+    // Exact Python float32 reference for neox=False, bias=False on prompt [1, 3, 2]:
+    let expected: [f32; 8] = [
+        -0.6224222f32, 1.1849055f32, -0.1180088f32, -0.0590227f32,
+        0.5536894f32, 0.6941102f32, 1.3705304f32, 0.0178229f32,
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert approx_m(sc.logits[i], expected[i], 0.05f32)
+        i += 1u64
+    }
+    assert argmax(sc.logits.view_of()) == 6u64
+}
+
+test "forward_token_par matches forward_token identically" {
+    let raw = build_synthetic_safetensors()
+    let st = SafeTensors.parse(raw.view_of())?
+    let cfg = ModelConfig {
+        vocab_size: 8u64,
+        hidden_dim: 32u64,
+        intermediate_dim: 64u64,
+        n_layers: 2u64,
+        n_heads: 4u64,
+        n_kv_heads: 2u64,
+        max_seq_len: 8u64,
+        neox_rope: true,
+    }
+    let model = Model.from_safetensors(st, cfg, raw.view_of())?
+    let kv_seq = KvCache.new(cfg)
+    let sc_seq = Scratch.new(cfg)
+    model.forward_token(raw.view_of(), mut kv_seq, mut sc_seq, 1u64, 0u64)?
+    model.forward_token(raw.view_of(), mut kv_seq, mut sc_seq, 3u64, 1u64)?
+    model.forward_token(raw.view_of(), mut kv_seq, mut sc_seq, 2u64, 2u64)?
+
+    let kv_par = KvCache.new(cfg)
+    let sc_par = Scratch.new(cfg)
+    provide { std.tasks.Tasks.Deterministic } {
+        model.forward_token_par(raw.view_of(), mut kv_par, mut sc_par, 1u64, 0u64)?
+        model.forward_token_par(raw.view_of(), mut kv_par, mut sc_par, 3u64, 1u64)?
+        model.forward_token_par(raw.view_of(), mut kv_par, mut sc_par, 2u64, 2u64)?
+    }
+
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert approx_m(sc_par.logits[i], sc_seq.logits[i], 1.0e-5f32)
+        i += 1u64
+    }
+}

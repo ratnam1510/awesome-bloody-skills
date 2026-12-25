@@ -1,0 +1,397 @@
+/// Pure-Blood BPE tokenizer supporting both SentencePiece/Llama (score-based + `▁`) and
+/// GPT-2/Qwen2/SmolLM2 (byte-level unicode mapping + `merges` rank table) (`caps: []`).
+namespace blood_infer;
+
+pub const TOKEN_TYPE_NORMAL: i32 = 1i32
+pub const TOKEN_TYPE_CONTROL: i32 = 3i32
+pub const TOKEN_TYPE_BYTE: i32 = 6i32
+
+@derive(std.Eq, std.Show)
+pub struct Tokenizer {
+    pub vocab: Vec<str>,
+    pub scores: Vec<f32>,
+    pub token_types: Vec<i32>,
+    pub bos_id: Option<u64> = .None,
+    pub eos_id: Option<u64> = .None,
+    pub add_bos: bool = false,
+    pub sp_space_prefix: bool = false,
+    pub gpt2_byte_level: bool = false,
+    priv token_to_id: Map<str, u64>,
+    priv merge_ranks: Map<str, u64>,
+    priv byte_tokens: [i64; 256],
+}
+
+priv fn parse_byte_token(tok: str) -> Option<u8> {
+    let b = std.bytes.of_str(tok)
+    if b.len() != 6u64 { return .None }
+    if b[0] != 60u8 || b[1] != 48u8 || b[2] != 120u8 || b[5] != 62u8 { // "<0x..>"
+        return .None
+    }
+    let hi = parse_hex_nibble(b[3])?
+    let lo = parse_hex_nibble(b[4])?
+    .Some((hi << 4) | lo)
+}
+
+priv fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+// =============================================================================
+// GPT-2 reversible byte-to-unicode mapping (used by GPT-2, Qwen2, SmolLM2, Llama-3)
+// =============================================================================
+
+priv fn is_gpt2_direct_byte(b: u8) -> bool {
+    (b >= 33u8 && b <= 126u8) || (b >= 161u8 && b <= 172u8) || b >= 174u8
+}
+
+priv fn gpt2_byte_to_scalar(b: u8) -> u32 {
+    if is_gpt2_direct_byte(b) {
+        return b.to_u32()
+    }
+    // Count how many non-direct bytes precede `b` in 0..255 -> mapped to 256 + idx.
+    let idx: u32 = 0u32
+    let i: u32 = 0u32
+    let bu = b.to_u32()
+    while i < bu {
+        if !is_gpt2_direct_byte(i.to_u8()) {
+            idx += 1u32
+        }
+        i += 1u32
+    }
+    256u32 + idx
+}
+
+priv fn gpt2_scalar_to_byte(cp: u32) -> Option<u8> {
+    if cp < 256u32 && is_gpt2_direct_byte(cp.to_u8()) {
+        return .Some(cp.to_u8())
+    }
+    if cp >= 256u32 && cp < 324u32 {
+        let target = cp - 256u32
+        let idx: u32 = 0u32
+        let i: u32 = 0u32
+        while i < 256u32 {
+            if !is_gpt2_direct_byte(i.to_u8()) {
+                if idx == target {
+                    return .Some(i.to_u8())
+                }
+                idx += 1u32
+            }
+            i += 1u32
+        }
+    }
+    .None
+}
+
+priv fn gpt2_encode_bytes(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        out.push_str(std.text.from_scalar(gpt2_byte_to_scalar(b)))
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn decode_utf8_scalar(bytes: [u8], pos: u64) -> (u32, u64) {
+    let b0 = bytes[pos]
+    if (b0 & 0x80u8) == 0u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if (b0 & 0xE0u8) == 0xC0u8 && pos + 1u64 < bytes.len() {
+        let cp = ((b0 & 0x1Fu8).to_u32() << 6) | (bytes[pos + 1u64] & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && pos + 2u64 < bytes.len() {
+        let cp = ((b0 & 0x0Fu8).to_u32() << 12)
+            | ((bytes[pos + 1u64] & 0x3Fu8).to_u32() << 6)
+            | (bytes[pos + 2u64] & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && pos + 3u64 < bytes.len() {
+        let cp = ((b0 & 0x07u8).to_u32() << 18)
+            | ((bytes[pos + 1u64] & 0x3Fu8).to_u32() << 12)
+            | ((bytes[pos + 2u64] & 0x3Fu8).to_u32() << 6)
+            | (bytes[pos + 3u64] & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (b0.to_u32(), 1u64)
+}
+
+priv fn gpt2_decode_bytes(text: str, mut out: std.bytes.Bytes) {
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let step = decode_utf8_scalar(bytes, i)
+        match gpt2_scalar_to_byte(step.0) {
+            .Some(bv) => out.push_byte(bv),
+            .None => {
+                let k: u64 = 0u64
+                while k < step.1 {
+                    out.push_byte(bytes[i + k])
+                    k += 1u64
+                }
+            }
+        }
+        i += step.1
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct TokenizerConfig {
+    pub bos_id: Option<u64> = .None,
+    pub eos_id: Option<u64> = .None,
+    pub add_bos: bool = false,
+    pub sp_space_prefix: bool = false,
+    pub gpt2_byte_level: bool = false,
+}
+
+/// Builds a tokenizer from parallel `vocab`, optional `scores`, optional `token_types`, and config.
+pub fn Tokenizer.new(
+    move vocab: Vec<str>,
+    move scores: Vec<f32>,
+    move token_types: Vec<i32>,
+    config: TokenizerConfig,
+) -> Tokenizer {
+    let token_to_id: Map<str, u64> = Map.new()
+    let merge_ranks: Map<str, u64> = Map.new()
+    let byte_tokens: [i64; 256] = [-1i64; 256]
+    let i: u64 = 0u64
+    while i < vocab.len() {
+        let tok = vocab[i].clone()
+        if parse_byte_token(tok) is .Some(bv) {
+            byte_tokens[bv.to_u64()] = i.to_i64()
+        }
+        token_to_id.insert(tok, i)
+        i += 1u64
+    }
+    Tokenizer {
+        vocab,
+        scores,
+        token_types,
+        bos_id: config.bos_id,
+        eos_id: config.eos_id,
+        add_bos: config.add_bos,
+        sp_space_prefix: config.sp_space_prefix,
+        gpt2_byte_level: config.gpt2_byte_level,
+        token_to_id,
+        merge_ranks,
+        byte_tokens,
+    }
+}
+
+/// Constructs a tokenizer straight from a parsed `GgufFile`'s `tokenizer.ggml.*` metadata.
+pub fn Tokenizer.from_gguf(g: GgufFile) -> Tokenizer fails { Error } {
+    let vocab = g.get_str_array("tokenizer.ggml.tokens")
+        ?? fail Error.invalid_config("GGUF missing tokenizer.ggml.tokens")
+    let scores = g.get_f32_array("tokenizer.ggml.scores") ?? []
+    let token_types = g.get_i32_array("tokenizer.ggml.token_type") ?? []
+    let bos_id = g.get_u64("tokenizer.ggml.bos_token_id")
+    let eos_id = g.get_u64("tokenizer.ggml.eos_token_id")
+    let add_bos = g.get_bool("tokenizer.ggml.add_bos_token") ?? false
+    let model_kind = g.get_str("tokenizer.ggml.model") ?? "llama"
+    let gpt2_byte_level = model_kind == "gpt2"
+    let sp_space_prefix = model_kind == "llama" || model_kind == "gemma4"
+    let tok = Tokenizer.new(
+        move vocab,
+        move scores,
+        move token_types,
+        TokenizerConfig { bos_id, eos_id, add_bos, sp_space_prefix, gpt2_byte_level },
+    )
+    if g.get_str_array("tokenizer.ggml.merges") is .Some(merges) {
+        let rank: u64 = 0u64
+        for m in merges {
+            tok.merge_ranks.insert(m.clone(), rank)
+            rank += 1u64
+        }
+    }
+    tok
+}
+
+pub fn Tokenizer.vocab_size(tok: Tokenizer) -> u64 {
+    tok.vocab.len()
+}
+
+priv fn score_of(tok: Tokenizer, id: u64) -> f32 {
+    if id < tok.scores.len() {
+        tok.scores[id]
+    } else {
+        0.0f32 - id.to_f32()
+    }
+}
+
+priv fn replace_spaces_with_sp(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        if b == 32u8 {
+            out.push_byte(0xE2u8)
+            out.push_byte(0x96u8)
+            out.push_byte(0x81u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn replace_sp_with_spaces(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if i + 2u64 < bytes.len() && bytes[i] == 0xE2u8 && bytes[i + 1u64] == 0x96u8 && bytes[i + 2u64] == 0x81u8 {
+            out.push_byte(32u8)
+            i += 3u64
+        } else {
+            out.push_byte(bytes[i])
+            i += 1u64
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn utf8_char_len(lead: u8) -> u64 {
+    if (lead & 0x80u8) == 0u8 { return 1u64 }
+    if (lead & 0xE0u8) == 0xC0u8 { return 2u64 }
+    if (lead & 0xF0u8) == 0xE0u8 { return 3u64 }
+    if (lead & 0xF8u8) == 0xF0u8 { return 4u64 }
+    1u64
+}
+
+/// Encodes `text` into token IDs (rank-based GPT-2 BPE when `merges` exist, else score-based).
+pub fn Tokenizer.encode(tok: Tokenizer, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if tok.add_bos {
+        if tok.bos_id is .Some(bid) {
+            out.push(bid)
+        }
+    }
+    if text.is_empty() {
+        return out
+    }
+    let norm = if tok.gpt2_byte_level {
+        gpt2_encode_bytes(text)
+    } else if tok.sp_space_prefix {
+        replace_spaces_with_sp(text)
+    } else {
+        text.clone()
+    }
+    let bytes = std.bytes.of_str(norm)
+
+    let ids: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let clen = utf8_char_len(bytes[i])
+        let end = if i + clen <= bytes.len() { i + clen } else { bytes.len() }
+        let piece_slice: [u8] = bytes[i..end]
+        let piece_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(piece_slice)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let matched = false
+        if piece_opt is .Some(piece) {
+            if tok.token_to_id.get_view(piece) is .Some(id_view) {
+                ids.push(id_view.to_owned())
+                matched = true
+            }
+        }
+        if !matched {
+            let bi = i
+            while bi < end {
+                let btid = tok.byte_tokens[bytes[bi].to_u64()]
+                if btid >= 0i64 {
+                    ids.push(btid.to_u64())
+                }
+                bi += 1u64
+            }
+        }
+        i = end
+    }
+
+    let use_ranks = !tok.merge_ranks.is_empty()
+    loop {
+        if ids.len() < 2u64 {
+            break
+        }
+        let best_score: f32 = -1.0e30f32
+        let best_rank: u64 = 18_446_744_073_709_551_615u64
+        let best_id: u64 = 0u64
+        let best_idx: Option<u64> = .None
+        let j: u64 = 0u64
+        while j + 1u64 < ids.len() {
+            let left = tok.vocab[ids[j]]
+            let right = tok.vocab[ids[j + 1u64]]
+            let merged = "$left$right"
+            if tok.token_to_id.get_view(merged) is .Some(mid_view) {
+                let mid = mid_view.to_owned()
+                if use_ranks {
+                    let pair_key = "$left $right"
+                    if tok.merge_ranks.get_view(pair_key) is .Some(r_view) {
+                        let r = r_view.to_owned()
+                        if r < best_rank {
+                            best_rank = r
+                            best_id = mid
+                            best_idx = .Some(j)
+                        }
+                    }
+                } else {
+                    let sc = score_of(tok, mid)
+                    if best_idx is .None || sc > best_score {
+                        best_score = sc
+                        best_id = mid
+                        best_idx = .Some(j)
+                    }
+                }
+            }
+            j += 1u64
+        }
+        match best_idx {
+            .Some(idx) => {
+                ids[idx] = best_id
+                let next: Vec<u64> = Vec.with_capacity(ids.len() - 1u64)
+                let k: u64 = 0u64
+                while k < ids.len() {
+                    if k != idx + 1u64 {
+                        next.push(ids[k])
+                    }
+                    k += 1u64
+                }
+                ids = next
+            }
+            .None => break,
+        }
+    }
+
+    for id in ids {
+        out.push(id)
+    }
+    out
+}
+
+/// Decodes a sequence of token IDs back into a UTF-8 string.
+pub fn Tokenizer.decode(tok: Tokenizer, ids: [u64]) -> str {
+    let raw = std.bytes.Bytes.new()
+    for id in ids {
+        if id >= tok.vocab.len() {
+            continue
+        }
+        if id < tok.token_types.len() && tok.token_types[id] == TOKEN_TYPE_CONTROL {
+            continue
+        }
+        let piece = tok.vocab[id]
+        if tok.gpt2_byte_level {
+            gpt2_decode_bytes(piece, mut raw)
+        } else if parse_byte_token(piece) is .Some(bv) {
+            raw.push_byte(bv)
+        } else {
+            raw.push_str(piece)
+        }
+    }
+    let text = raw.to_str() catch { std.Malformed { .. } => std.text.from_utf8_lossy(raw.view_of()) }
+    if tok.sp_space_prefix {
+        replace_sp_with_spaces(text)
+    } else {
+        text
+    }
+}

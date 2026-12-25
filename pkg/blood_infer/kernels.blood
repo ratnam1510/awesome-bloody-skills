@@ -1,0 +1,1792 @@
+/// Pure-Blood SIMD (`std.simd.f32x8`) tensor kernels and fused quantized dot products.
+///
+/// Zero heap allocations in every kernel; safe to execute directly against `mmap_ro` slices.
+namespace blood_infer;
+
+/// SIMD `f32x8` dot product of two equal-length `f32` slices with scalar tail.
+pub fn dot_f32(a: [f32], b: [f32]) -> f32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        acc = std.simd.f32x8.fma(va, vb, acc)
+        i += 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        sum += a[i] * b[i]
+        i += 1u64
+    }
+    sum
+}
+
+/// Zero-copy SIMD `f32x8` dot product reading `F32` weights straight from raw LE bytes.
+pub fn dot_f32_bytes(w_bytes: [u8], w_off: u64, x: [f32]) -> f32 {
+    let n = x.len()
+    let acc = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let vw = std.simd.f32x8.load(w_bytes, w_off + i * 4u64)
+        let vx = std.simd.f32x8.load_slice(x, i)
+        acc = std.simd.f32x8.fma(vw, vx, acc)
+        i += 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(acc)
+    while i < n {
+        sum += read_f32_le(w_bytes, w_off + i * 4u64) * x[i]
+        i += 1u64
+    }
+    sum
+}
+
+/// Fused zero-copy SIMD `f16x8 -> f32x8` dot product against `f32` activation vector.
+pub fn dot_f16_bytes(w_bytes: [u8], w_off: u64, x: [f32]) -> f32 {
+    let n = x.len()
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let vw0 = std.simd.f16x8.to_f32(std.simd.f16x8.load(w_bytes, w_off + i * 2u64))
+        let vx0 = std.simd.f32x8.load_slice(x, i)
+        let vw1 = std.simd.f16x8.to_f32(std.simd.f16x8.load(w_bytes, w_off + (i + 8u64) * 2u64))
+        let vx1 = std.simd.f32x8.load_slice(x, i + 8u64)
+        acc0 = std.simd.f32x8.fma(vw0, vx0, acc0)
+        acc1 = std.simd.f32x8.fma(vw1, vx1, acc1)
+        i += 16u64
+    }
+    while i + 8u64 <= n {
+        let vw = std.simd.f16x8.to_f32(std.simd.f16x8.load(w_bytes, w_off + i * 2u64))
+        let vx = std.simd.f32x8.load_slice(x, i)
+        acc0 = std.simd.f32x8.fma(vw, vx, acc0)
+        i += 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1))
+    while i < n {
+        let w = f16_to_f32(read_u16_le(w_bytes, w_off + i * 2u64))
+        sum += w * x[i]
+        i += 1u64
+    }
+    sum
+}
+
+/// Fused zero-copy SIMD `bf16 -> f32x8` dot product (`2×` unrolled, packed `u32` loads).
+@overflow(wrap)
+pub fn dot_bf16_bytes(w_bytes: [u8], w_off: u64, x: [f32]) -> f32 {
+    let n = x.len()
+    let acc0 = std.simd.f32x8.splat(0.0f32)
+    let acc1 = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        let boff = w_off + i * 2u64
+        let u0 = read_u32_le(w_bytes, boff); let u1 = read_u32_le(w_bytes, boff + 4u64)
+        let u2 = read_u32_le(w_bytes, boff + 8u64); let u3 = read_u32_le(w_bytes, boff + 12u64)
+        let u4 = read_u32_le(w_bytes, boff + 16u64); let u5 = read_u32_le(w_bytes, boff + 20u64)
+        let u6 = read_u32_le(w_bytes, boff + 24u64); let u7 = read_u32_le(w_bytes, boff + 28u64)
+        let vw0 = std.simd.f32x8.from_array([
+            std.f32.from_bits(u0 << 16), std.f32.from_bits(u0 & 0xFFFF_0000u32),
+            std.f32.from_bits(u1 << 16), std.f32.from_bits(u1 & 0xFFFF_0000u32),
+            std.f32.from_bits(u2 << 16), std.f32.from_bits(u2 & 0xFFFF_0000u32),
+            std.f32.from_bits(u3 << 16), std.f32.from_bits(u3 & 0xFFFF_0000u32),
+        ])
+        let vw1 = std.simd.f32x8.from_array([
+            std.f32.from_bits(u4 << 16), std.f32.from_bits(u4 & 0xFFFF_0000u32),
+            std.f32.from_bits(u5 << 16), std.f32.from_bits(u5 & 0xFFFF_0000u32),
+            std.f32.from_bits(u6 << 16), std.f32.from_bits(u6 & 0xFFFF_0000u32),
+            std.f32.from_bits(u7 << 16), std.f32.from_bits(u7 & 0xFFFF_0000u32),
+        ])
+        acc0 = std.simd.f32x8.fma(vw0, std.simd.f32x8.load_slice(x, i), acc0)
+        acc1 = std.simd.f32x8.fma(vw1, std.simd.f32x8.load_slice(x, i + 8u64), acc1)
+        i += 16u64
+    }
+    while i + 8u64 <= n {
+        let boff = w_off + i * 2u64
+        let u0 = read_u32_le(w_bytes, boff); let u1 = read_u32_le(w_bytes, boff + 4u64)
+        let u2 = read_u32_le(w_bytes, boff + 8u64); let u3 = read_u32_le(w_bytes, boff + 12u64)
+        let vw = std.simd.f32x8.from_array([
+            std.f32.from_bits(u0 << 16), std.f32.from_bits(u0 & 0xFFFF_0000u32),
+            std.f32.from_bits(u1 << 16), std.f32.from_bits(u1 & 0xFFFF_0000u32),
+            std.f32.from_bits(u2 << 16), std.f32.from_bits(u2 & 0xFFFF_0000u32),
+            std.f32.from_bits(u3 << 16), std.f32.from_bits(u3 & 0xFFFF_0000u32),
+        ])
+        acc0 = std.simd.f32x8.fma(vw, std.simd.f32x8.load_slice(x, i), acc0)
+        i += 8u64
+    }
+    let sum = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1))
+    while i < n {
+        let w = bf16_to_f32(read_u16_le(w_bytes, w_off + i * 2u64))
+        sum += w * x[i]
+        i += 1u64
+    }
+    sum
+}
+
+priv fn i8_from_u32_lane(word: u32, shift: u32) -> f32 {
+    // Extract byte at `shift` and sign-extend branchlessly: ((b ^ 128) - 128) maps 0..127 -> 0..127, 128..255 -> -128..-1.
+    let b = ((word >> shift) & 255u32).to_i32()
+    ((b ^ 128i32) - 128i32).to_f32()
+}
+
+/// Fused zero-copy SIMD `Q8_0` dot product (`34 B` per `32` weights) with branchless sign-extension
+/// and batched `u32` loads.
+pub fn dot_q8_0_bytes(w_bytes: [u8], w_off: u64, x: [f32]) -> f32 {
+    let blocks = x.len() / QUANT_BLOCK
+    let total = std.simd.f32x8.splat(0.0f32)
+    let b: u64 = 0u64
+    while b < blocks {
+        let boff = w_off + b * Q8_0_BLOCK_BYTES
+        let d = std.simd.f32x8.splat(f16_to_f32(read_u16_le(w_bytes, boff)))
+        let qoff = boff + 2u64
+        let xbase = b * QUANT_BLOCK
+
+        let w0 = read_u32_le(w_bytes, qoff)
+        let w1 = read_u32_le(w_bytes, qoff + 4u64)
+        let w2 = read_u32_le(w_bytes, qoff + 8u64)
+        let w3 = read_u32_le(w_bytes, qoff + 12u64)
+        let w4 = read_u32_le(w_bytes, qoff + 16u64)
+        let w5 = read_u32_le(w_bytes, qoff + 20u64)
+        let w6 = read_u32_le(w_bytes, qoff + 24u64)
+        let w7 = read_u32_le(w_bytes, qoff + 28u64)
+
+        let q0 = std.simd.f32x8.from_array([
+            i8_from_u32_lane(w0, 0u32), i8_from_u32_lane(w0, 8u32),
+            i8_from_u32_lane(w0, 16u32), i8_from_u32_lane(w0, 24u32),
+            i8_from_u32_lane(w1, 0u32), i8_from_u32_lane(w1, 8u32),
+            i8_from_u32_lane(w1, 16u32), i8_from_u32_lane(w1, 24u32),
+        ])
+        let q1 = std.simd.f32x8.from_array([
+            i8_from_u32_lane(w2, 0u32), i8_from_u32_lane(w2, 8u32),
+            i8_from_u32_lane(w2, 16u32), i8_from_u32_lane(w2, 24u32),
+            i8_from_u32_lane(w3, 0u32), i8_from_u32_lane(w3, 8u32),
+            i8_from_u32_lane(w3, 16u32), i8_from_u32_lane(w3, 24u32),
+        ])
+        let q2 = std.simd.f32x8.from_array([
+            i8_from_u32_lane(w4, 0u32), i8_from_u32_lane(w4, 8u32),
+            i8_from_u32_lane(w4, 16u32), i8_from_u32_lane(w4, 24u32),
+            i8_from_u32_lane(w5, 0u32), i8_from_u32_lane(w5, 8u32),
+            i8_from_u32_lane(w5, 16u32), i8_from_u32_lane(w5, 24u32),
+        ])
+        let q3 = std.simd.f32x8.from_array([
+            i8_from_u32_lane(w6, 0u32), i8_from_u32_lane(w6, 8u32),
+            i8_from_u32_lane(w6, 16u32), i8_from_u32_lane(w6, 24u32),
+            i8_from_u32_lane(w7, 0u32), i8_from_u32_lane(w7, 8u32),
+            i8_from_u32_lane(w7, 16u32), i8_from_u32_lane(w7, 24u32),
+        ])
+
+        let bacc0 = std.simd.f32x8.mul(q0, std.simd.f32x8.load_slice(x, xbase))
+        let bacc1 = std.simd.f32x8.mul(q1, std.simd.f32x8.load_slice(x, xbase + 8u64))
+        bacc0 = std.simd.f32x8.fma(q2, std.simd.f32x8.load_slice(x, xbase + 16u64), bacc0)
+        bacc1 = std.simd.f32x8.fma(q3, std.simd.f32x8.load_slice(x, xbase + 24u64), bacc1)
+        total = std.simd.f32x8.fma(std.simd.f32x8.add(bacc0, bacc1), d, total)
+        b += 1u64
+    }
+    std.simd.f32x8.reduce_add(total)
+}
+
+/// Fused zero-copy SIMD `Q4_0` dot product (`18 B` per `32` weights) with zero allocation.
+pub fn dot_q4_0_bytes(w_bytes: [u8], w_off: u64, x: [f32]) -> f32 {
+    let blocks = x.len() / QUANT_BLOCK
+    let total = std.simd.f32x8.splat(0.0f32)
+    let b: u64 = 0u64
+    while b < blocks {
+        let boff = w_off + b * Q4_0_BLOCK_BYTES
+        let d = std.simd.f32x8.splat(f16_to_f32(read_u16_le(w_bytes, boff)))
+        let poff = boff + 2u64
+        let xbase = b * QUANT_BLOCK
+
+        let p0 = w_bytes[poff]
+        let p1 = w_bytes[poff + 1u64]
+        let p2 = w_bytes[poff + 2u64]
+        let p3 = w_bytes[poff + 3u64]
+        let p4 = w_bytes[poff + 4u64]
+        let p5 = w_bytes[poff + 5u64]
+        let p6 = w_bytes[poff + 6u64]
+        let p7 = w_bytes[poff + 7u64]
+        let p8 = w_bytes[poff + 8u64]
+        let p9 = w_bytes[poff + 9u64]
+        let p10 = w_bytes[poff + 10u64]
+        let p11 = w_bytes[poff + 11u64]
+        let p12 = w_bytes[poff + 12u64]
+        let p13 = w_bytes[poff + 13u64]
+        let p14 = w_bytes[poff + 14u64]
+        let p15 = w_bytes[poff + 15u64]
+
+        let lo0 = std.simd.f32x8.from_array([
+            ((p0 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p1 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p2 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p3 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p4 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p5 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p6 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p7 & 15u8).to_i32() - 8i32).to_f32(),
+        ])
+        let lo1 = std.simd.f32x8.from_array([
+            ((p8 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p9 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p10 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p11 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p12 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p13 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p14 & 15u8).to_i32() - 8i32).to_f32(),
+            ((p15 & 15u8).to_i32() - 8i32).to_f32(),
+        ])
+        let hi0 = std.simd.f32x8.from_array([
+            ((p0 >> 4).to_i32() - 8i32).to_f32(),
+            ((p1 >> 4).to_i32() - 8i32).to_f32(),
+            ((p2 >> 4).to_i32() - 8i32).to_f32(),
+            ((p3 >> 4).to_i32() - 8i32).to_f32(),
+            ((p4 >> 4).to_i32() - 8i32).to_f32(),
+            ((p5 >> 4).to_i32() - 8i32).to_f32(),
+            ((p6 >> 4).to_i32() - 8i32).to_f32(),
+            ((p7 >> 4).to_i32() - 8i32).to_f32(),
+        ])
+        let hi1 = std.simd.f32x8.from_array([
+            ((p8 >> 4).to_i32() - 8i32).to_f32(),
+            ((p9 >> 4).to_i32() - 8i32).to_f32(),
+            ((p10 >> 4).to_i32() - 8i32).to_f32(),
+            ((p11 >> 4).to_i32() - 8i32).to_f32(),
+            ((p12 >> 4).to_i32() - 8i32).to_f32(),
+            ((p13 >> 4).to_i32() - 8i32).to_f32(),
+            ((p14 >> 4).to_i32() - 8i32).to_f32(),
+            ((p15 >> 4).to_i32() - 8i32).to_f32(),
+        ])
+
+        let bacc0 = std.simd.f32x8.mul(lo0, std.simd.f32x8.load_slice(x, xbase))
+        let bacc1 = std.simd.f32x8.mul(lo1, std.simd.f32x8.load_slice(x, xbase + 8u64))
+        bacc0 = std.simd.f32x8.fma(hi0, std.simd.f32x8.load_slice(x, xbase + 16u64), bacc0)
+        bacc1 = std.simd.f32x8.fma(hi1, std.simd.f32x8.load_slice(x, xbase + 24u64), bacc1)
+        total = std.simd.f32x8.fma(std.simd.f32x8.add(bacc0, bacc1), d, total)
+        b += 1u64
+    }
+    std.simd.f32x8.reduce_add(total)
+}
+
+/// Dispatches matrix-vector product `out[r] = dot(W[r, :], x)` directly over raw weight bytes.
+pub fn matvec_weight(
+    mut out: [f32],
+    w_bytes: [u8],
+    w_off: u64,
+    dtype: DType,
+    rows: u64,
+    cols: u64,
+    x: [f32],
+) fails { Error } {
+    if out.len() < rows || x.len() < cols {
+        fail Error.invalid_shape("matvec buffer too small for (${rows}x${cols})")
+    }
+    let row_bytes = dtype.byte_size(cols)?
+    let total_bytes = std.u64.checked_mul(rows, row_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec byte size overflow"),
+    }
+    let end = std.u64.checked_add(w_off, total_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec offset overflow"),
+    }
+    if end > w_bytes.len() {
+        fail Error.out_of_bounds("matvec weight slice extends past EOF")
+    }
+    let xv: [f32] = x[0..cols]
+    let r: u64 = 0u64
+    match dtype {
+        .F32 => {
+            while r < rows {
+                out[r] = dot_f32_bytes(w_bytes, w_off + r * row_bytes, xv)
+                r += 1u64
+            }
+        }
+        .F16 => {
+            while r < rows {
+                out[r] = dot_f16_bytes(w_bytes, w_off + r * row_bytes, xv)
+                r += 1u64
+            }
+        }
+        .BF16 => {
+            while r < rows {
+                out[r] = dot_bf16_bytes(w_bytes, w_off + r * row_bytes, xv)
+                r += 1u64
+            }
+        }
+        .Q8_0 => {
+            while r < rows {
+                out[r] = dot_q8_0_bytes(w_bytes, w_off + r * row_bytes, xv)
+                r += 1u64
+            }
+        }
+        .Q4_0 => {
+            while r < rows {
+                out[r] = dot_q4_0_bytes(w_bytes, w_off + r * row_bytes, xv)
+                r += 1u64
+            }
+        }
+        .Q5_0 => {
+            while r < rows {
+                out[r] = dot_q5_0_bytes(w_bytes, w_off + r * row_bytes, xv)
+                r += 1u64
+            }
+        }
+        .Q4_K => {
+            while r < rows {
+                out[r] = dot_q4_k_bytes(w_bytes, w_off + r * row_bytes, xv)
+                r += 1u64
+            }
+        }
+        .Q6_K => {
+            while r < rows {
+                out[r] = dot_q6_k_bytes(w_bytes, w_off + r * row_bytes, xv)
+                r += 1u64
+            }
+        }
+        _ => fail Error.unsupported_dtype("unsupported matvec dtype: ${dtype.name()}"),
+    }
+}
+
+/// Quantizes `f32` activation vector `x` (length multiple of 32) into parallel `Q8_0` buffers
+/// (`xq`: `i8` quants, `xd`: `f32` block scales, `xsum`: `i32` block sums for `Q4_0` bias term).
+pub fn quantize_x_q8_0(x: [f32], mut xq: [i8], mut xd: [f32], mut xsum: [i32]) {
+    let blocks = x.len() / QUANT_BLOCK
+    let b: u64 = 0u64
+    while b < blocks {
+        let base = b * QUANT_BLOCK
+        let max_v = std.simd.f32x8.splat(0.0f32)
+        max_v = std.simd.f32x8.max(max_v, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base)))
+        max_v = std.simd.f32x8.max(max_v, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base + 8u64)))
+        max_v = std.simd.f32x8.max(max_v, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base + 16u64)))
+        max_v = std.simd.f32x8.max(max_v, std.simd.f32x8.abs(std.simd.f32x8.load_slice(x, base + 24u64)))
+        let amax = std.simd.f32x8.reduce_max(max_v)
+        let d: f32 = amax / 127.0f32
+        let id: f32 = if d != 0.0f32 { 1.0f32 / d } else { 0.0f32 }
+        xd[b] = d
+        let s: i32 = 0i32
+        let k: u64 = 0u64
+        while k < QUANT_BLOCK {
+            let v = x[base + k] * id
+            let q = if v >= 0.0f32 { (v + 0.5f32).to_i32_sat() } else { (v - 0.5f32).to_i32_sat() }
+            let qc = if q < -127i32 { -127i32 } else if q > 127i32 { 127i32 } else { q }
+            xq[base + k] = qc.to_i8()
+            s += qc
+            k += 1u64
+        }
+        xsum[b] = s
+        b += 1u64
+    }
+}
+
+/// Hardware `sdot` `Q8_0 × Q8_0` dot product (`2×` unrolled, `2 × std.simd.i8x16.sdot` per block).
+@overflow(wrap)
+pub fn dot_q8_0_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32]) -> f32 {
+    let blocks = xd.len()
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let total0: f32 = 0.0f32
+    let total1: f32 = 0.0f32
+    let b: u64 = 0u64
+    while b + 2u64 <= blocks {
+        let boff0 = w_off + b * Q8_0_BLOCK_BYTES
+        let boff1 = boff0 + Q8_0_BLOCK_BYTES
+        let xbase0 = b * QUANT_BLOCK
+        let xbase1 = xbase0 + QUANT_BLOCK
+
+        let acc0 = std.simd.i8x16.sdot(
+            zero4,
+            std.simd.i8x16.load(w_bytes, boff0 + 2u64),
+            std.simd.i8x16.load_slice(xq, xbase0),
+        )
+        let acc1 = std.simd.i8x16.sdot(
+            zero4,
+            std.simd.i8x16.load(w_bytes, boff1 + 2u64),
+            std.simd.i8x16.load_slice(xq, xbase1),
+        )
+        acc0 = std.simd.i8x16.sdot(
+            acc0,
+            std.simd.i8x16.load(w_bytes, boff0 + 18u64),
+            std.simd.i8x16.load_slice(xq, xbase0 + 16u64),
+        )
+        acc1 = std.simd.i8x16.sdot(
+            acc1,
+            std.simd.i8x16.load(w_bytes, boff1 + 18u64),
+            std.simd.i8x16.load_slice(xq, xbase1 + 16u64),
+        )
+
+        let dw0 = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff0)).to_f32()
+        let dw1 = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff1)).to_f32()
+        total0 += std.simd.i32x4.reduce_add(acc0).to_f32() * (dw0 * xd[b])
+        total1 += std.simd.i32x4.reduce_add(acc1).to_f32() * (dw1 * xd[b + 1u64])
+        b += 2u64
+    }
+    while b < blocks {
+        let boff = w_off + b * Q8_0_BLOCK_BYTES
+        let qoff = boff + 2u64
+        let xbase = b * QUANT_BLOCK
+        let acc = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(w_bytes, qoff), std.simd.i8x16.load_slice(xq, xbase))
+        acc = std.simd.i8x16.sdot(acc, std.simd.i8x16.load(w_bytes, qoff + 16u64), std.simd.i8x16.load_slice(xq, xbase + 16u64))
+        let dw = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff)).to_f32()
+        total0 += std.simd.i32x4.reduce_add(acc).to_f32() * (dw * xd[b])
+        b += 1u64
+    }
+    total0 + total1
+}
+
+/// 4-row tiled hardware `sdot` `Q8_0 × Q8_0` (reuses `xq` and `xd` across 4 rows).
+@overflow(wrap)
+pub fn dot4_q8_0_q8_0(
+    w_bytes: [u8],
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    xq: [i8],
+    xd: [f32],
+) -> (f32, f32, f32, f32) {
+    let blocks = xd.len()
+    let row_bytes = blocks * Q8_0_BLOCK_BYTES
+    let x_needed = blocks * QUANT_BLOCK
+    if w0 + row_bytes > w_bytes.len()
+        || w1 + row_bytes > w_bytes.len()
+        || w2 + row_bytes > w_bytes.len()
+        || w3 + row_bytes > w_bytes.len()
+        || x_needed > xq.len()
+    {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let r0: [u8] = w_bytes[w0..w0 + row_bytes]
+    let r1: [u8] = w_bytes[w1..w1 + row_bytes]
+    let r2: [u8] = w_bytes[w2..w2 + row_bytes]
+    let r3: [u8] = w_bytes[w3..w3 + row_bytes]
+    let xv: [i8] = xq[0..x_needed]
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let t0: f32 = 0.0f32
+    let t1: f32 = 0.0f32
+    let t2: f32 = 0.0f32
+    let t3: f32 = 0.0f32
+    let b: u64 = 0u64
+    let boff: u64 = 0u64
+    let xbase: u64 = 0u64
+    while b < blocks {
+        if boff + Q8_0_BLOCK_BYTES > row_bytes || xbase + QUANT_BLOCK > x_needed { break }
+        let x0 = std.simd.i8x16.load_slice(xv, xbase)
+        let x1 = std.simd.i8x16.load_slice(xv, xbase + 16u64)
+        let xdb = xd[b]
+
+        let a0 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(r0, boff + 2u64), x0)
+        let a1 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(r1, boff + 2u64), x0)
+        let a2 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(r2, boff + 2u64), x0)
+        let a3 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(r3, boff + 2u64), x0)
+
+        a0 = std.simd.i8x16.sdot(a0, std.simd.i8x16.load(r0, boff + 18u64), x1)
+        a1 = std.simd.i8x16.sdot(a1, std.simd.i8x16.load(r1, boff + 18u64), x1)
+        a2 = std.simd.i8x16.sdot(a2, std.simd.i8x16.load(r2, boff + 18u64), x1)
+        a3 = std.simd.i8x16.sdot(a3, std.simd.i8x16.load(r3, boff + 18u64), x1)
+
+        t0 += std.simd.i32x4.reduce_add(a0).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(r0, boff)).to_f32() * xdb)
+        t1 += std.simd.i32x4.reduce_add(a1).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(r1, boff)).to_f32() * xdb)
+        t2 += std.simd.i32x4.reduce_add(a2).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(r2, boff)).to_f32() * xdb)
+        t3 += std.simd.i32x4.reduce_add(a3).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(r3, boff)).to_f32() * xdb)
+        b += 1u64
+        boff += Q8_0_BLOCK_BYTES
+        xbase += QUANT_BLOCK
+    }
+    (t0, t1, t2, t3)
+}
+
+/// Hardware `sdot` `Q4_0 × Q8_0` dot product (`2×` unrolled, zero-subtraction `sum_qx` trick).
+@overflow(wrap)
+pub fn dot_q4_0_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32], xsum: [i32]) -> f32 {
+    let blocks = xd.len()
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let tmp0: [u8; 16] = [0u8; 16]
+    let tmp1: [u8; 16] = [0u8; 16]
+    let mask = 0x0F0F_0F0F_0F0F_0F0Fu64
+    let total0: f32 = 0.0f32
+    let total1: f32 = 0.0f32
+    let b: u64 = 0u64
+    while b + 2u64 <= blocks {
+        let boff0 = w_off + b * Q4_0_BLOCK_BYTES
+        let boff1 = boff0 + Q4_0_BLOCK_BYTES
+        let xbase0 = b * QUANT_BLOCK
+        let xbase1 = xbase0 + QUANT_BLOCK
+
+        let p0a = std.bytes.load_u64_le(w_bytes, boff0 + 2u64)
+        let p0b = std.bytes.load_u64_le(w_bytes, boff0 + 10u64)
+        let p1a = std.bytes.load_u64_le(w_bytes, boff1 + 2u64)
+        let p1b = std.bytes.load_u64_le(w_bytes, boff1 + 10u64)
+
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, p0a & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, p0b & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 0u64, p1a & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 8u64, p1b & mask)
+        let acc0 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp0, 0u64), std.simd.i8x16.load_slice(xq, xbase0))
+        let acc1 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp1, 0u64), std.simd.i8x16.load_slice(xq, xbase1))
+
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, (p0a >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, (p0b >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 0u64, (p1a >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 8u64, (p1b >> 4) & mask)
+        acc0 = std.simd.i8x16.sdot(acc0, std.simd.i8x16.load(tmp0, 0u64), std.simd.i8x16.load_slice(xq, xbase0 + 16u64))
+        acc1 = std.simd.i8x16.sdot(acc1, std.simd.i8x16.load(tmp1, 0u64), std.simd.i8x16.load_slice(xq, xbase1 + 16u64))
+
+        let d0 = std.simd.i32x4.reduce_add(acc0) - 8i32 * xsum[b]
+        let d1 = std.simd.i32x4.reduce_add(acc1) - 8i32 * xsum[b + 1u64]
+        let dw0 = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff0)).to_f32()
+        let dw1 = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff1)).to_f32()
+        total0 += d0.to_f32() * (dw0 * xd[b])
+        total1 += d1.to_f32() * (dw1 * xd[b + 1u64])
+        b += 2u64
+    }
+    while b < blocks {
+        let boff = w_off + b * Q4_0_BLOCK_BYTES
+        let poff = boff + 2u64
+        let xbase = b * QUANT_BLOCK
+        let p0 = std.bytes.load_u64_le(w_bytes, poff)
+        let p1 = std.bytes.load_u64_le(w_bytes, poff + 8u64)
+
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, p0 & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, p1 & mask)
+        let acc = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp0, 0u64), std.simd.i8x16.load_slice(xq, xbase))
+
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, (p0 >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, (p1 >> 4) & mask)
+        acc = std.simd.i8x16.sdot(acc, std.simd.i8x16.load(tmp0, 0u64), std.simd.i8x16.load_slice(xq, xbase + 16u64))
+
+        let dot_i = std.simd.i32x4.reduce_add(acc) - 8i32 * xsum[b]
+        let dw = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, boff)).to_f32()
+        total0 += dot_i.to_f32() * (dw * xd[b])
+        b += 1u64
+    }
+    total0 + total1
+}
+
+/// 4-row tiled hardware `sdot` `Q4_0 × Q8_0` (reuses `xq`, `xd`, `xsum` across 4 rows).
+@overflow(wrap)
+pub fn dot4_q4_0_q8_0(
+    w_bytes: [u8],
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+) -> (f32, f32, f32, f32) {
+    let blocks = xd.len()
+    let row_bytes = blocks * Q4_0_BLOCK_BYTES
+    let x_needed = blocks * QUANT_BLOCK
+    if w0 + row_bytes > w_bytes.len()
+        || w1 + row_bytes > w_bytes.len()
+        || w2 + row_bytes > w_bytes.len()
+        || w3 + row_bytes > w_bytes.len()
+        || x_needed > xq.len()
+    {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let r0: [u8] = w_bytes[w0..w0 + row_bytes]
+    let r1: [u8] = w_bytes[w1..w1 + row_bytes]
+    let r2: [u8] = w_bytes[w2..w2 + row_bytes]
+    let r3: [u8] = w_bytes[w3..w3 + row_bytes]
+    let xv: [i8] = xq[0..x_needed]
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let tmp0: [u8; 16] = [0u8; 16]
+    let tmp1: [u8; 16] = [0u8; 16]
+    let mask = 0x0F0F_0F0F_0F0F_0F0Fu64
+    let t0: f32 = 0.0f32
+    let t1: f32 = 0.0f32
+    let t2: f32 = 0.0f32
+    let t3: f32 = 0.0f32
+    let b: u64 = 0u64
+    let boff: u64 = 0u64
+    let xbase: u64 = 0u64
+    while b < blocks {
+        let x0 = std.simd.i8x16.load_slice(xv, xbase)
+        let x1 = std.simd.i8x16.load_slice(xv, xbase + 16u64)
+        let xdb = xd[b]
+        let bias = 8i32 * xsum[b]
+
+        let p0a = std.bytes.load_u64_le(r0, boff + 2u64)
+        let p0b = std.bytes.load_u64_le(r0, boff + 10u64)
+        let p1a = std.bytes.load_u64_le(r1, boff + 2u64)
+        let p1b = std.bytes.load_u64_le(r1, boff + 10u64)
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, p0a & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, p0b & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 0u64, p1a & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 8u64, p1b & mask)
+        let a0 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp0, 0u64), x0)
+        let a1 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp1, 0u64), x0)
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, (p0a >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, (p0b >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 0u64, (p1a >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 8u64, (p1b >> 4) & mask)
+        a0 = std.simd.i8x16.sdot(a0, std.simd.i8x16.load(tmp0, 0u64), x1)
+        a1 = std.simd.i8x16.sdot(a1, std.simd.i8x16.load(tmp1, 0u64), x1)
+
+        let p2a = std.bytes.load_u64_le(r2, boff + 2u64)
+        let p2b = std.bytes.load_u64_le(r2, boff + 10u64)
+        let p3a = std.bytes.load_u64_le(r3, boff + 2u64)
+        let p3b = std.bytes.load_u64_le(r3, boff + 10u64)
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, p2a & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, p2b & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 0u64, p3a & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 8u64, p3b & mask)
+        let a2 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp0, 0u64), x0)
+        let a3 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp1, 0u64), x0)
+        std.bytes.store_u64_le_slice(mut tmp0, 0u64, (p2a >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp0, 8u64, (p2b >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 0u64, (p3a >> 4) & mask)
+        std.bytes.store_u64_le_slice(mut tmp1, 8u64, (p3b >> 4) & mask)
+        a2 = std.simd.i8x16.sdot(a2, std.simd.i8x16.load(tmp0, 0u64), x1)
+        a3 = std.simd.i8x16.sdot(a3, std.simd.i8x16.load(tmp1, 0u64), x1)
+
+        t0 += (std.simd.i32x4.reduce_add(a0) - bias).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(r0, boff)).to_f32() * xdb)
+        t1 += (std.simd.i32x4.reduce_add(a1) - bias).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(r1, boff)).to_f32() * xdb)
+        t2 += (std.simd.i32x4.reduce_add(a2) - bias).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(r2, boff)).to_f32() * xdb)
+        t3 += (std.simd.i32x4.reduce_add(a3) - bias).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(r3, boff)).to_f32() * xdb)
+        b += 1u64
+        boff += Q4_0_BLOCK_BYTES
+        xbase += QUANT_BLOCK
+    }
+    (t0, t1, t2, t3)
+}
+
+/// Returns `true` if `dtype` has a hardware `sdot` `Q8_0`-activation kernel.
+pub fn is_sdot_dtype(dtype: DType) -> bool {
+    (dtype is .Q8_0) || (dtype is .Q4_0) || (dtype is .Q5_0) || (dtype is .Q4_K) || (dtype is .Q6_K)
+}
+
+/// Returns `true` if `cols` is aligned to the super-block width required by `dtype`'s `sdot` kernel.
+pub fn sdot_cols_ok(cols: u64, dtype: DType) -> bool {
+    match dtype {
+        .Q8_0 => (cols % QUANT_BLOCK) == 0u64,
+        .Q4_0 => (cols % QUANT_BLOCK) == 0u64,
+        .Q5_0 => (cols % QUANT_BLOCK) == 0u64,
+        .Q4_K => (cols % QK_K) == 0u64,
+        .Q6_K => (cols % QK_K) == 0u64,
+        _ => false,
+    }
+}
+
+/// Fused multi-core `gate + up + GLU` projection writing `act(gate(x)) * up(x)` into `out`
+/// in a single `par_for_chunks_mut` barrier.
+pub fn matvec_glu_q8_par(
+    mut out: [f32],
+    w_bytes: [u8],
+    gate_off: u64,
+    gate_dtype: DType,
+    up_off: u64,
+    up_dtype: DType,
+    rows: u64,
+    cols: u64,
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+    act: Activation,
+) needs { std.tasks.Tasks } fails { Error } {
+    if out.len() < rows || gate_dtype != up_dtype || !sdot_cols_ok(cols, gate_dtype) {
+        fail Error.unsupported_dtype("matvec_glu_q8_par requires matching aligned Q8_0/Q4_0/Q4_K/Q6_K weights")
+    }
+    let blocks = cols / QUANT_BLOCK
+    let row_bytes = gate_dtype.byte_size(cols)?
+    let xqv: [i8] = xq[0..cols]
+    let xdv: [f32] = xd[0..blocks]
+    let xsv: [i32] = xsum[0..blocks]
+    let chunk_len: u64 = if rows >= 4_096u64 { 256u64 } else if rows >= 1_024u64 { 128u64 } else { 64u64 }
+    match gate_dtype {
+        .Q8_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= rows { return () }
+            let lim = if base_row + chunk.len() > rows { rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let r_off = (base_row + i) * row_bytes
+                let go = gate_off + r_off; let uo = up_off + r_off
+                let g = dot4_q8_0_q8_0(w_bytes, go, go + row_bytes, go + row_bytes * 2u64, go + row_bytes * 3u64, xqv, xdv)
+                let u = dot4_q8_0_q8_0(w_bytes, uo, uo + row_bytes, uo + row_bytes * 2u64, uo + row_bytes * 3u64, xqv, xdv)
+                chunk[i] = activate(g.0, act) * u.0
+                chunk[i + 1u64] = activate(g.1, act) * u.1
+                chunk[i + 2u64] = activate(g.2, act) * u.2
+                chunk[i + 3u64] = activate(g.3, act) * u.3
+                i += 4u64
+            }
+            while i < lim {
+                let r_off = (base_row + i) * row_bytes
+                let g = dot_q8_0_q8_0(w_bytes, gate_off + r_off, xqv, xdv)
+                let u = dot_q8_0_q8_0(w_bytes, up_off + r_off, xqv, xdv)
+                chunk[i] = activate(g, act) * u
+                i += 1u64
+            }
+        },
+        .Q4_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= rows { return () }
+            let lim = if base_row + chunk.len() > rows { rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let r_off = (base_row + i) * row_bytes
+                let go = gate_off + r_off; let uo = up_off + r_off
+                let g = dot4_q4_0_q8_0(w_bytes, go, go + row_bytes, go + row_bytes * 2u64, go + row_bytes * 3u64, xqv, xdv, xsv)
+                let u = dot4_q4_0_q8_0(w_bytes, uo, uo + row_bytes, uo + row_bytes * 2u64, uo + row_bytes * 3u64, xqv, xdv, xsv)
+                chunk[i] = activate(g.0, act) * u.0
+                chunk[i + 1u64] = activate(g.1, act) * u.1
+                chunk[i + 2u64] = activate(g.2, act) * u.2
+                chunk[i + 3u64] = activate(g.3, act) * u.3
+                i += 4u64
+            }
+            while i < lim {
+                let r_off = (base_row + i) * row_bytes
+                let g = dot_q4_0_q8_0(w_bytes, gate_off + r_off, xqv, xdv, xsv)
+                let u = dot_q4_0_q8_0(w_bytes, up_off + r_off, xqv, xdv, xsv)
+                chunk[i] = activate(g, act) * u
+                i += 1u64
+            }
+        },
+        .Q5_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= rows { return () }
+            let lim = if base_row + chunk.len() > rows { rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let r_off = (base_row + i) * row_bytes
+                let go = gate_off + r_off; let uo = up_off + r_off
+                let g = dot4_q5_0_q8_0(w_bytes, go, go + row_bytes, go + row_bytes * 2u64, go + row_bytes * 3u64, xqv, xdv, xsv)
+                let u = dot4_q5_0_q8_0(w_bytes, uo, uo + row_bytes, uo + row_bytes * 2u64, uo + row_bytes * 3u64, xqv, xdv, xsv)
+                chunk[i] = activate(g.0, act) * u.0
+                chunk[i + 1u64] = activate(g.1, act) * u.1
+                chunk[i + 2u64] = activate(g.2, act) * u.2
+                chunk[i + 3u64] = activate(g.3, act) * u.3
+                i += 4u64
+            }
+            while i < lim {
+                let r_off = (base_row + i) * row_bytes
+                let g = dot_q5_0_q8_0(w_bytes, gate_off + r_off, xqv, xdv, xsv)
+                let u = dot_q5_0_q8_0(w_bytes, up_off + r_off, xqv, xdv, xsv)
+                chunk[i] = activate(g, act) * u
+                i += 1u64
+            }
+        },
+        .Q4_K => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= rows { return () }
+            let lim = if base_row + chunk.len() > rows { rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let r_off = (base_row + i) * row_bytes
+                let go = gate_off + r_off; let uo = up_off + r_off
+                let g = dot4_q4_k_q8_0(w_bytes, go, go + row_bytes, go + row_bytes * 2u64, go + row_bytes * 3u64, xqv, xdv, xsv)
+                let u = dot4_q4_k_q8_0(w_bytes, uo, uo + row_bytes, uo + row_bytes * 2u64, uo + row_bytes * 3u64, xqv, xdv, xsv)
+                chunk[i] = activate(g.0, act) * u.0
+                chunk[i + 1u64] = activate(g.1, act) * u.1
+                chunk[i + 2u64] = activate(g.2, act) * u.2
+                chunk[i + 3u64] = activate(g.3, act) * u.3
+                i += 4u64
+            }
+            while i < lim {
+                let r_off = (base_row + i) * row_bytes
+                let g = dot_q4_k_q8_0(w_bytes, gate_off + r_off, xqv, xdv, xsv)
+                let u = dot_q4_k_q8_0(w_bytes, up_off + r_off, xqv, xdv, xsv)
+                chunk[i] = activate(g, act) * u
+                i += 1u64
+            }
+        },
+        .Q6_K => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= rows { return () }
+            let lim = if base_row + chunk.len() > rows { rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let r_off = (base_row + i) * row_bytes
+                let go = gate_off + r_off; let uo = up_off + r_off
+                let g = dot4_q6_k_q8_0(w_bytes, go, go + row_bytes, go + row_bytes * 2u64, go + row_bytes * 3u64, xqv, xdv)
+                let u = dot4_q6_k_q8_0(w_bytes, uo, uo + row_bytes, uo + row_bytes * 2u64, uo + row_bytes * 3u64, xqv, xdv)
+                chunk[i] = activate(g.0, act) * u.0
+                chunk[i + 1u64] = activate(g.1, act) * u.1
+                chunk[i + 2u64] = activate(g.2, act) * u.2
+                chunk[i + 3u64] = activate(g.3, act) * u.3
+                i += 4u64
+            }
+            while i < lim {
+                let r_off = (base_row + i) * row_bytes
+                let g = dot_q6_k_q8_0(w_bytes, gate_off + r_off, xqv, xdv)
+                let u = dot_q6_k_q8_0(w_bytes, up_off + r_off, xqv, xdv)
+                chunk[i] = activate(g, act) * u
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Fused multi-core `gate + up + SwiGLU` projection writing `silu(gate(x)) * up(x)` into `out`
+/// in a single `par_for_chunks_mut` barrier.
+pub fn matvec_swiglu_q8_par(
+    mut out: [f32],
+    w_bytes: [u8],
+    gate_off: u64,
+    gate_dtype: DType,
+    up_off: u64,
+    up_dtype: DType,
+    rows: u64,
+    cols: u64,
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+) needs { std.tasks.Tasks } fails { Error } {
+    matvec_glu_q8_par(mut out, w_bytes, gate_off, gate_dtype, up_off, up_dtype, rows, cols, xq, xd, xsum, .SiLU)?
+}
+
+/// Fused multi-core `Q + K + V` projection into one contiguous buffer `[q | k | v]`
+/// in a single `par_for_chunks_mut` barrier (cuts 2 barriers per layer!).
+pub fn matvec_qkv_q8_par(
+    mut qkv_out: [f32],
+    w_bytes: [u8],
+    q_off: u64,
+    k_off: u64,
+    v_off: u64,
+    dtype: DType,
+    h_dim: u64,
+    q_dim: u64,
+    kv_dim: u64,
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+) needs { std.tasks.Tasks } fails { Error } {
+    let total_rows = q_dim + kv_dim + kv_dim
+    if qkv_out.len() < total_rows || !sdot_cols_ok(h_dim, dtype) {
+        fail Error.unsupported_dtype("matvec_qkv_q8_par requires aligned Q8_0/Q4_0/Q4_K/Q6_K weights")
+    }
+    let blocks = h_dim / QUANT_BLOCK
+    let row_bytes = dtype.byte_size(h_dim)?
+    let xqv: [i8] = xq[0..h_dim]
+    let xdv: [f32] = xd[0..blocks]
+    let xsv: [i32] = xsum[0..blocks]
+    let q_end = q_dim
+    let k_end = q_dim + kv_dim
+    let chunk_len: u64 = if total_rows >= 2_048u64 { 128u64 } else { 64u64 }
+    match dtype {
+        .Q8_0 => std.tasks.par_for_chunks_mut(mut qkv_out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= total_rows { return () }
+            let lim = if base_row + chunk.len() > total_rows { total_rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let gr = base_row + i
+                if gr + 4u64 <= q_end {
+                    let o = q_off + gr * row_bytes
+                    let r = dot4_q8_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv)
+                    chunk[i] = r.0; chunk[i + 1u64] = r.1; chunk[i + 2u64] = r.2; chunk[i + 3u64] = r.3
+                    i += 4u64
+                } else if gr >= q_end && gr + 4u64 <= k_end {
+                    let o = k_off + (gr - q_end) * row_bytes
+                    let r = dot4_q8_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv)
+                    chunk[i] = r.0; chunk[i + 1u64] = r.1; chunk[i + 2u64] = r.2; chunk[i + 3u64] = r.3
+                    i += 4u64
+                } else if gr >= k_end {
+                    let o = v_off + (gr - k_end) * row_bytes
+                    let r = dot4_q8_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv)
+                    chunk[i] = r.0; chunk[i + 1u64] = r.1; chunk[i + 2u64] = r.2; chunk[i + 3u64] = r.3
+                    i += 4u64
+                } else {
+                    break
+                }
+            }
+            while i < lim {
+                let gr = base_row + i
+                let w_row_off = if gr < q_end {
+                    q_off + gr * row_bytes
+                } else if gr < k_end {
+                    k_off + (gr - q_end) * row_bytes
+                } else {
+                    v_off + (gr - k_end) * row_bytes
+                }
+                chunk[i] = dot_q8_0_q8_0(w_bytes, w_row_off, xqv, xdv)
+                i += 1u64
+            }
+        },
+        .Q4_0 => std.tasks.par_for_chunks_mut(mut qkv_out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= total_rows { return () }
+            let lim = if base_row + chunk.len() > total_rows { total_rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let gr = base_row + i
+                if gr + 4u64 <= q_end {
+                    let o = q_off + gr * row_bytes
+                    let r = dot4_q4_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv, xsv)
+                    chunk[i] = r.0; chunk[i + 1u64] = r.1; chunk[i + 2u64] = r.2; chunk[i + 3u64] = r.3
+                    i += 4u64
+                } else if gr >= q_end && gr + 4u64 <= k_end {
+                    let o = k_off + (gr - q_end) * row_bytes
+                    let r = dot4_q4_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv, xsv)
+                    chunk[i] = r.0; chunk[i + 1u64] = r.1; chunk[i + 2u64] = r.2; chunk[i + 3u64] = r.3
+                    i += 4u64
+                } else if gr >= k_end {
+                    let o = v_off + (gr - k_end) * row_bytes
+                    let r = dot4_q4_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv, xsv)
+                    chunk[i] = r.0; chunk[i + 1u64] = r.1; chunk[i + 2u64] = r.2; chunk[i + 3u64] = r.3
+                    i += 4u64
+                } else {
+                    break
+                }
+            }
+            while i < lim {
+                let gr = base_row + i
+                let w_row_off = if gr < q_end {
+                    q_off + gr * row_bytes
+                } else if gr < k_end {
+                    k_off + (gr - q_end) * row_bytes
+                } else {
+                    v_off + (gr - k_end) * row_bytes
+                }
+                chunk[i] = dot_q4_0_q8_0(w_bytes, w_row_off, xqv, xdv, xsv)
+                i += 1u64
+            }
+        },
+        .Q5_0 => std.tasks.par_for_chunks_mut(mut qkv_out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= total_rows { return () }
+            let lim = if base_row + chunk.len() > total_rows { total_rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i < lim {
+                let gr = base_row + i
+                let w_row_off = if gr < q_end {
+                    q_off + gr * row_bytes
+                } else if gr < k_end {
+                    k_off + (gr - q_end) * row_bytes
+                } else {
+                    v_off + (gr - k_end) * row_bytes
+                }
+                chunk[i] = dot_q5_0_q8_0(w_bytes, w_row_off, xqv, xdv, xsv)
+                i += 1u64
+            }
+        },
+        .Q4_K => std.tasks.par_for_chunks_mut(mut qkv_out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= total_rows { return () }
+            let lim = if base_row + chunk.len() > total_rows { total_rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i < lim {
+                let gr = base_row + i
+                let w_row_off = if gr < q_end {
+                    q_off + gr * row_bytes
+                } else if gr < k_end {
+                    k_off + (gr - q_end) * row_bytes
+                } else {
+                    v_off + (gr - k_end) * row_bytes
+                }
+                chunk[i] = dot_q4_k_q8_0(w_bytes, w_row_off, xqv, xdv, xsv)
+                i += 1u64
+            }
+        },
+        .Q6_K => std.tasks.par_for_chunks_mut(mut qkv_out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= total_rows { return () }
+            let lim = if base_row + chunk.len() > total_rows { total_rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i < lim {
+                let gr = base_row + i
+                let w_row_off = if gr < q_end {
+                    q_off + gr * row_bytes
+                } else if gr < k_end {
+                    k_off + (gr - q_end) * row_bytes
+                } else {
+                    v_off + (gr - k_end) * row_bytes
+                }
+                chunk[i] = dot_q6_k_q8_0(w_bytes, w_row_off, xqv, xdv)
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Multi-core row-parallel matvec using pre-quantized `Q8_0` activations (`sdot`) for quantized
+/// weights and `f32x8`/`f16x8` SIMD for floating-point weights.
+pub fn matvec_weight_q8_par(
+    mut out: [f32],
+    w_bytes: [u8],
+    w_off: u64,
+    dtype: DType,
+    rows: u64,
+    cols: u64,
+    x: [f32],
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+) needs { std.tasks.Tasks } fails { Error } {
+    if !sdot_cols_ok(cols, dtype) {
+        matvec_weight_par(mut out, w_bytes, w_off, dtype, rows, cols, x)?
+        return ()
+    }
+    if out.len() < rows || x.len() < cols {
+        matvec_weight(mut out, w_bytes, w_off, dtype, rows, cols, x)?
+        return ()
+    }
+    let blocks = cols / QUANT_BLOCK
+    let row_bytes = dtype.byte_size(cols)?
+    let total_bytes = std.u64.checked_mul(rows, row_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec_q8_par byte size overflow"),
+    }
+    let end = std.u64.checked_add(w_off, total_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec_q8_par offset overflow"),
+    }
+    if end > w_bytes.len() {
+        fail Error.out_of_bounds("matvec_q8_par weight slice extends past EOF")
+    }
+    let xqv: [i8] = xq[0..cols]
+    let xdv: [f32] = xd[0..blocks]
+    let xsv: [i32] = xsum[0..blocks]
+    let chunk_len: u64 = if rows >= 32_768u64 {
+        256u64
+    } else if rows >= 4_096u64 {
+        128u64
+    } else if rows >= 1_024u64 {
+        64u64
+    } else {
+        32u64
+    }
+    match dtype {
+        .Q8_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= rows { return () }
+            let lim = if base_row + chunk.len() > rows { rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let o = w_off + (base_row + i) * row_bytes
+                let res = dot4_q8_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv)
+                chunk[i] = res.0; chunk[i + 1u64] = res.1; chunk[i + 2u64] = res.2; chunk[i + 3u64] = res.3
+                i += 4u64
+            }
+            while i < lim {
+                chunk[i] = dot_q8_0_q8_0(w_bytes, w_off + (base_row + i) * row_bytes, xqv, xdv)
+                i += 1u64
+            }
+        },
+        .Q4_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= rows { return () }
+            let lim = if base_row + chunk.len() > rows { rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let o = w_off + (base_row + i) * row_bytes
+                let res = dot4_q4_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv, xsv)
+                chunk[i] = res.0; chunk[i + 1u64] = res.1; chunk[i + 2u64] = res.2; chunk[i + 3u64] = res.3
+                i += 4u64
+            }
+            while i < lim {
+                chunk[i] = dot_q4_0_q8_0(w_bytes, w_off + (base_row + i) * row_bytes, xqv, xdv, xsv)
+                i += 1u64
+            }
+        },
+        .Q5_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= rows { return () }
+            let lim = if base_row + chunk.len() > rows { rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let o = w_off + (base_row + i) * row_bytes
+                let res = dot4_q5_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv, xsv)
+                chunk[i] = res.0; chunk[i + 1u64] = res.1; chunk[i + 2u64] = res.2; chunk[i + 3u64] = res.3
+                i += 4u64
+            }
+            while i < lim {
+                chunk[i] = dot_q5_0_q8_0(w_bytes, w_off + (base_row + i) * row_bytes, xqv, xdv, xsv)
+                i += 1u64
+            }
+        },
+        .Q4_K => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= rows { return () }
+            let lim = if base_row + chunk.len() > rows { rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let o = w_off + (base_row + i) * row_bytes
+                let res = dot4_q4_k_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv, xsv)
+                chunk[i] = res.0; chunk[i + 1u64] = res.1; chunk[i + 2u64] = res.2; chunk[i + 3u64] = res.3
+                i += 4u64
+            }
+            while i < lim {
+                chunk[i] = dot_q4_k_q8_0(w_bytes, w_off + (base_row + i) * row_bytes, xqv, xdv, xsv)
+                i += 1u64
+            }
+        },
+        .Q6_K => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            if base_row >= rows { return () }
+            let lim = if base_row + chunk.len() > rows { rows - base_row } else { chunk.len() }
+            let i: u64 = 0u64
+            while i + 4u64 <= lim {
+                let o = w_off + (base_row + i) * row_bytes
+                let res = dot4_q6_k_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv)
+                chunk[i] = res.0; chunk[i + 1u64] = res.1; chunk[i + 2u64] = res.2; chunk[i + 3u64] = res.3
+                i += 4u64
+            }
+            while i < lim {
+                chunk[i] = dot_q6_k_q8_0(w_bytes, w_off + (base_row + i) * row_bytes, xqv, xdv)
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Single-threaded matvec using pre-quantized `Q8_0` activations (`sdot`) for quantized weights.
+pub fn matvec_weight_q8(
+    mut out: [f32],
+    w_bytes: [u8],
+    w_off: u64,
+    dtype: DType,
+    rows: u64,
+    cols: u64,
+    x: [f32],
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+) fails { Error } {
+    if !sdot_cols_ok(cols, dtype) {
+        matvec_weight(mut out, w_bytes, w_off, dtype, rows, cols, x)?
+        return ()
+    }
+    let blocks = cols / QUANT_BLOCK
+    let row_bytes = dtype.byte_size(cols)?
+    let total_bytes = std.u64.checked_mul(rows, row_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec_q8 byte size overflow"),
+    }
+    let end = std.u64.checked_add(w_off, total_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec_q8 offset overflow"),
+    }
+    if end > w_bytes.len() {
+        fail Error.out_of_bounds("matvec_q8 weight slice extends past EOF")
+    }
+    let xqv: [i8] = xq[0..cols]
+    let xdv: [f32] = xd[0..blocks]
+    let xsv: [i32] = xsum[0..blocks]
+    let r: u64 = 0u64
+    match dtype {
+        .Q8_0 => {
+            while r + 4u64 <= rows {
+                let o = w_off + r * row_bytes
+                let res = dot4_q8_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv)
+                out[r] = res.0; out[r + 1u64] = res.1; out[r + 2u64] = res.2; out[r + 3u64] = res.3
+                r += 4u64
+            }
+            while r < rows {
+                out[r] = dot_q8_0_q8_0(w_bytes, w_off + r * row_bytes, xqv, xdv)
+                r += 1u64
+            }
+        }
+        .Q4_0 => {
+            while r + 4u64 <= rows {
+                let o = w_off + r * row_bytes
+                let res = dot4_q4_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv, xsv)
+                out[r] = res.0; out[r + 1u64] = res.1; out[r + 2u64] = res.2; out[r + 3u64] = res.3
+                r += 4u64
+            }
+            while r < rows {
+                out[r] = dot_q4_0_q8_0(w_bytes, w_off + r * row_bytes, xqv, xdv, xsv)
+                r += 1u64
+            }
+        }
+        .Q5_0 => {
+            while r + 4u64 <= rows {
+                let o = w_off + r * row_bytes
+                let res = dot4_q5_0_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv, xsv)
+                out[r] = res.0; out[r + 1u64] = res.1; out[r + 2u64] = res.2; out[r + 3u64] = res.3
+                r += 4u64
+            }
+            while r < rows {
+                out[r] = dot_q5_0_q8_0(w_bytes, w_off + r * row_bytes, xqv, xdv, xsv)
+                r += 1u64
+            }
+        }
+        .Q4_K => {
+            while r + 4u64 <= rows {
+                let o = w_off + r * row_bytes
+                let res = dot4_q4_k_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv, xsv)
+                out[r] = res.0; out[r + 1u64] = res.1; out[r + 2u64] = res.2; out[r + 3u64] = res.3
+                r += 4u64
+            }
+            while r < rows {
+                out[r] = dot_q4_k_q8_0(w_bytes, w_off + r * row_bytes, xqv, xdv, xsv)
+                r += 1u64
+            }
+        }
+        .Q6_K => {
+            while r + 4u64 <= rows {
+                let o = w_off + r * row_bytes
+                let res = dot4_q6_k_q8_0(w_bytes, o, o + row_bytes, o + row_bytes * 2u64, o + row_bytes * 3u64, xqv, xdv)
+                out[r] = res.0; out[r + 1u64] = res.1; out[r + 2u64] = res.2; out[r + 3u64] = res.3
+                r += 4u64
+            }
+            while r < rows {
+                out[r] = dot_q6_k_q8_0(w_bytes, w_off + r * row_bytes, xqv, xdv)
+                r += 1u64
+            }
+        }
+        _ => (),
+    }
+}
+
+/// Multi-core row-parallel matrix-vector product using `std.tasks.par_for_chunks_mut`.
+///
+/// Falls back to single-threaded `matvec_weight` for small matrices (`rows < 128`).
+pub fn matvec_weight_par(
+    mut out: [f32],
+    w_bytes: [u8],
+    w_off: u64,
+    dtype: DType,
+    rows: u64,
+    cols: u64,
+    x: [f32],
+) needs { std.tasks.Tasks } fails { Error } {
+    if rows < 128u64 {
+        matvec_weight(mut out, w_bytes, w_off, dtype, rows, cols, x)?
+        return ()
+    }
+    if out.len() < rows || x.len() < cols {
+        fail Error.invalid_shape("matvec_par buffer too small for (${rows}x${cols})")
+    }
+    let row_bytes = dtype.byte_size(cols)?
+    let total_bytes = std.u64.checked_mul(rows, row_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec_par byte size overflow"),
+    }
+    let end = std.u64.checked_add(w_off, total_bytes) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("matvec_par offset overflow"),
+    }
+    if end > w_bytes.len() {
+        fail Error.out_of_bounds("matvec_par weight slice extends past EOF")
+    }
+    if !dtype.is_supported_weight() {
+        fail Error.unsupported_dtype("unsupported matvec_par dtype: ${dtype.name()}")
+    }
+
+    let xv: [f32] = x[0..cols]
+    if out.len() != rows {
+        matvec_weight(mut out, w_bytes, w_off, dtype, rows, cols, x)?
+        return ()
+    }
+    // Balance granularity vs work-stealing overhead across CPU cores.
+    let chunk_len: u64 = if rows >= 4096u64 { 128u64 } else if rows >= 1024u64 { 64u64 } else { 32u64 }
+    match dtype {
+        .F32 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                chunk[i] = dot_f32_bytes(w_bytes, w_off + (base_row + i) * row_bytes, xv)
+                i += 1u64
+            }
+        },
+        .F16 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                chunk[i] = dot_f16_bytes(w_bytes, w_off + (base_row + i) * row_bytes, xv)
+                i += 1u64
+            }
+        },
+        .BF16 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                chunk[i] = dot_bf16_bytes(w_bytes, w_off + (base_row + i) * row_bytes, xv)
+                i += 1u64
+            }
+        },
+        .Q8_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                chunk[i] = dot_q8_0_bytes(w_bytes, w_off + (base_row + i) * row_bytes, xv)
+                i += 1u64
+            }
+        },
+        .Q4_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                chunk[i] = dot_q4_0_bytes(w_bytes, w_off + (base_row + i) * row_bytes, xv)
+                i += 1u64
+            }
+        },
+        .Q5_0 => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                chunk[i] = dot_q5_0_bytes(w_bytes, w_off + (base_row + i) * row_bytes, xv)
+                i += 1u64
+            }
+        },
+        .Q4_K => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                chunk[i] = dot_q4_k_bytes(w_bytes, w_off + (base_row + i) * row_bytes, xv)
+                i += 1u64
+            }
+        },
+        .Q6_K => std.tasks.par_for_chunks_mut(mut out, chunk_len) { chunk_idx, mut chunk =>
+            let base_row = chunk_idx * chunk_len
+            let i: u64 = 0u64
+            while i < chunk.len() {
+                chunk[i] = dot_q6_k_bytes(w_bytes, w_off + (base_row + i) * row_bytes, xv)
+                i += 1u64
+            }
+        },
+        _ => fail Error.unsupported_dtype("unsupported matvec_par dtype: ${dtype.name()}"),
+    }
+}
+
+/// Copies a single row (e.g. token embedding lookup) from raw weights into `out[0..cols]`.
+pub fn load_row_f32(
+    mut out: [f32],
+    w_bytes: [u8],
+    w_off: u64,
+    dtype: DType,
+    row: u64,
+    cols: u64,
+) fails { Error } {
+    if out.len() < cols {
+        fail Error.invalid_shape("load_row_f32 output too small")
+    }
+    let row_bytes = dtype.byte_size(cols)?
+    let roff = w_off + row * row_bytes
+    if roff + row_bytes > w_bytes.len() {
+        fail Error.out_of_bounds("embedding row extends past EOF")
+    }
+    match dtype {
+        .F32 => {
+            let i: u64 = 0u64
+            while i < cols {
+                out[i] = read_f32_le(w_bytes, roff + i * 4u64)
+                i += 1u64
+            }
+        }
+        .F16 => {
+            let i: u64 = 0u64
+            while i < cols {
+                out[i] = f16_to_f32(read_u16_le(w_bytes, roff + i * 2u64))
+                i += 1u64
+            }
+        }
+        .BF16 => {
+            let i: u64 = 0u64
+            while i < cols {
+                out[i] = bf16_to_f32(read_u16_le(w_bytes, roff + i * 2u64))
+                i += 1u64
+            }
+        }
+        .Q8_0 => {
+            let blocks = cols / QUANT_BLOCK
+            let b: u64 = 0u64
+            while b < blocks {
+                dequant_q8_0_block(w_bytes, roff + b * Q8_0_BLOCK_BYTES, mut out[b * QUANT_BLOCK..(b + 1u64) * QUANT_BLOCK])
+                b += 1u64
+            }
+        }
+        .Q4_0 => {
+            let blocks = cols / QUANT_BLOCK
+            let b: u64 = 0u64
+            while b < blocks {
+                dequant_q4_0_block(w_bytes, roff + b * Q4_0_BLOCK_BYTES, mut out[b * QUANT_BLOCK..(b + 1u64) * QUANT_BLOCK])
+                b += 1u64
+            }
+        }
+        .Q5_0 => {
+            let blocks = cols / QUANT_BLOCK
+            let b: u64 = 0u64
+            while b < blocks {
+                dequant_q5_0_block(w_bytes, roff + b * Q5_0_BLOCK_BYTES, mut out[b * QUANT_BLOCK..(b + 1u64) * QUANT_BLOCK])
+                b += 1u64
+            }
+        }
+        .Q4_K => {
+            let blocks = cols / QK_K
+            let b: u64 = 0u64
+            while b < blocks {
+                dequant_q4_k_block(w_bytes, roff + b * Q4_K_BLOCK_BYTES, mut out[b * QK_K..(b + 1u64) * QK_K])
+                b += 1u64
+            }
+        }
+        .Q6_K => {
+            let blocks = cols / QK_K
+            let b: u64 = 0u64
+            while b < blocks {
+                dequant_q6_k_block(w_bytes, roff + b * Q6_K_BLOCK_BYTES, mut out[b * QK_K..(b + 1u64) * QK_K])
+                b += 1u64
+            }
+        }
+        _ => fail Error.unsupported_dtype("unsupported embedding dtype: ${dtype.name()}"),
+    }
+}
+
+/// FFN gated activation function.
+@derive(Copy, std.Eq, std.Show)
+pub enum Activation {
+    SiLU,
+    GeluTanh,
+}
+
+/// Root Mean Square Layer Normalization without weight scale (Gemma 4 V-norm / PLE).
+pub fn rmsnorm_noweight(mut out: [f32], x: [f32], eps: f32) {
+    let n = x.len()
+    let ss = dot_f32(x, x)
+    let inv_v = std.simd.f32x8.splat(1.0f32 / std.f32.sqrt(ss / n.to_f32() + eps))
+    let inv_rms = 1.0f32 / std.f32.sqrt(ss / n.to_f32() + eps)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, i), inv_v), mut out, i)
+        i += 8u64
+    }
+    while i < n {
+        out[i] = x[i] * inv_rms
+        i += 1u64
+    }
+}
+
+/// Root Mean Square Layer Normalization with optional weight offset (`1.0` for HF Gemma SafeTensors).
+pub fn rmsnorm_offset(mut out: [f32], x: [f32], weight: [f32], eps: f32, offset: f32) {
+    let n = x.len()
+    let ss = dot_f32(x, x)
+    let inv_rms = 1.0f32 / std.f32.sqrt(ss / n.to_f32() + eps)
+    let inv_v = std.simd.f32x8.splat(inv_rms)
+    let off_v = std.simd.f32x8.splat(offset)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let vx = std.simd.f32x8.load_slice(x, i)
+        let vw = std.simd.f32x8.add(std.simd.f32x8.load_slice(weight, i), off_v)
+        std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.mul(vx, inv_v), vw), mut out, i)
+        i += 8u64
+    }
+    while i < n {
+        out[i] = x[i] * inv_rms * (weight[i] + offset)
+        i += 1u64
+    }
+}
+
+/// Root Mean Square Layer Normalization: `out[i] = (x[i] / rms(x)) * weight[i]`.
+pub fn rmsnorm(mut out: [f32], x: [f32], weight: [f32], eps: f32) {
+    rmsnorm_offset(mut out, x, weight, eps, 0.0f32)
+}
+
+/// Per-head in-place weightless RMSNorm (Gemma 4 V-norm / Llama 4 L2 norm).
+pub fn rmsnorm_heads_noweight(mut x: [f32], n_heads: u64, head_dim: u64, eps: f32) {
+    let inv_n = 1.0f32 / head_dim.to_f32()
+    let h: u64 = 0u64
+    while h < n_heads {
+        let base = h * head_dim
+        let hv: [f32] = x[base..base + head_dim]
+        let ss = dot_f32(hv, hv)
+        let inv_rms = 1.0f32 / std.f32.sqrt(ss * inv_n + eps)
+        let d: u64 = 0u64
+        while d < head_dim {
+            x[base + d] = x[base + d] * inv_rms
+            d += 1u64
+        }
+        h += 1u64
+    }
+}
+
+/// Per-head in-place RMSNorm for QK-norm architectures (Qwen3, Gemma3, OLMo2).
+pub fn rmsnorm_heads(
+    mut x: [f32],
+    weight: [f32],
+    n_heads: u64,
+    head_dim: u64,
+    eps: f32,
+    offset: f32,
+) {
+    let inv_n = 1.0f32 / head_dim.to_f32()
+    let h: u64 = 0u64
+    while h < n_heads {
+        let base = h * head_dim
+        let hv: [f32] = x[base..base + head_dim]
+        let ss = dot_f32(hv, hv)
+        let inv_rms = 1.0f32 / std.f32.sqrt(ss * inv_n + eps)
+        let d: u64 = 0u64
+        while d < head_dim {
+            x[base + d] = x[base + d] * inv_rms * (weight[d] + offset)
+            d += 1u64
+        }
+        h += 1u64
+    }
+}
+
+/// Numerically stable in-place softmax over `x[start..start + len]`.
+pub fn softmax_range(mut x: [f32], start: u64, len: u64) {
+    if len == 0u64 {
+        return ()
+    }
+    let max_v = x[start]
+    let i: u64 = 1u64
+    while i < len {
+        let v = x[start + i]
+        if v > max_v { max_v = v }
+        i += 1u64
+    }
+    let sum: f32 = 0.0f32
+    let j: u64 = 0u64
+    while j < len {
+        let e = std.f32.exp(x[start + j] - max_v)
+        x[start + j] = e
+        sum += e
+        j += 1u64
+    }
+    if sum > 0.0f32 {
+        let inv = 1.0f32 / sum
+        let k: u64 = 0u64
+        while k < len {
+            x[start + k] *= inv
+            k += 1u64
+        }
+    }
+}
+
+/// Numerically stable in-place softmax over `x`.
+pub fn softmax_inplace(mut x: [f32]) {
+    softmax_range(mut x, 0u64, x.len())
+}
+
+/// SiLU activation: `x * sigmoid(x)`.
+pub fn silu(x: f32) -> f32 {
+    x / (1.0f32 + std.f32.exp(0.0f32 - x))
+}
+
+/// Sigmoid activation: `1 / (1 + exp(-x))`.
+pub fn sigmoid(x: f32) -> f32 {
+    1.0f32 / (1.0f32 + std.f32.exp(0.0f32 - x))
+}
+
+/// Tanh-approximated GELU (PyTorch `gelu(x, approximate="tanh")`, used by Gemma 1/2/3).
+pub fn gelu_tanh(x: f32) -> f32 {
+    let k: f32 = 0.7978845608f32 // sqrt(2 / pi)
+    let inner = k * (x + 0.044715f32 * x * x * x)
+    0.5f32 * x * (1.0f32 + std.f32.tanh(inner))
+}
+
+/// Evaluates `act(x)`.
+pub fn activate(x: f32, act: Activation) -> f32 {
+    match act {
+        .SiLU => silu(x),
+        .GeluTanh => gelu_tanh(x),
+    }
+}
+
+/// In-place SwiGLU: `gate[i] = silu(gate[i]) * up[i]`.
+pub fn swiglu_inplace(mut gate: [f32], up: [f32]) {
+    glu_inplace(mut gate, up, .SiLU)
+}
+
+/// In-place gated linear unit over `0..len`: `gate[i] = act(gate[i]) * up[i]`.
+pub fn glu_range_inplace(mut gate: [f32], up: [f32], len: u64, act: Activation) {
+    let i: u64 = 0u64
+    while i < len {
+        gate[i] = activate(gate[i], act) * up[i]
+        i += 1u64
+    }
+}
+
+/// In-place gated linear unit: `gate[i] = act(gate[i]) * up[i]`.
+pub fn glu_inplace(mut gate: [f32], up: [f32], act: Activation) {
+    glu_range_inplace(mut gate, up, gate.len(), act)
+}
+
+/// Gemma-style logit soft-capping: `cap * tanh(x / cap)`.
+pub fn softcap(x: f32, cap: f32) -> f32 {
+    cap * std.f32.tanh(x / cap)
+}
+
+/// In-place Gemma-style logit soft-capping over `x`.
+pub fn softcap_inplace(mut x: [f32], cap: f32) {
+    if cap <= 0.0f32 {
+        return ()
+    }
+    let inv_cap = 1.0f32 / cap
+    let i: u64 = 0u64
+    while i < x.len() {
+        x[i] = cap * std.f32.tanh(x[i] * inv_cap)
+        i += 1u64
+    }
+}
+
+/// In-place vector scale: `dst[i] *= s`.
+pub fn scale_inplace(mut dst: [f32], s: f32) {
+    let i: u64 = 0u64
+    while i < dst.len() {
+        dst[i] *= s
+        i += 1u64
+    }
+}
+
+/// In-place scaled vector add: `dst[i] += src[i] * s`.
+pub fn add_scaled_inplace(mut dst: [f32], src: [f32], s: f32) {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    let sv = std.simd.f32x8.splat(s)
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let vd = std.simd.f32x8.load_slice(dst, i)
+        let vs = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(vs, sv, vd), mut dst, i)
+        i += 8u64
+    }
+    while i < n {
+        dst[i] += src[i] * s
+        i += 1u64
+    }
+}
+
+/// In-place vector add: `dst[i] += src[i]`.
+pub fn add_inplace(mut dst: [f32], src: [f32]) {
+    let n = if dst.len() < src.len() { dst.len() } else { src.len() }
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        let vd = std.simd.f32x8.load_slice(dst, i)
+        let vs = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(vd, vs), mut dst, i)
+        i += 8u64
+    }
+    while i < n {
+        dst[i] += src[i]
+        i += 1u64
+    }
+}
+
+/// In-place scaled accumulation: `dst[d_off..d_off+len] += a * src[s_off..s_off+len]`.
+pub fn axpy_offset(mut dst: [f32], d_off: u64, src: [f32], s_off: u64, len: u64, a: f32) {
+    let av = std.simd.f32x8.splat(a)
+    let i: u64 = 0u64
+    while i + 8u64 <= len {
+        let vd = std.simd.f32x8.load_slice(dst, d_off + i)
+        let vs = std.simd.f32x8.load_slice(src, s_off + i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(vs, av, vd), mut dst, d_off + i)
+        i += 8u64
+    }
+    while i < len {
+        dst[d_off + i] += a * src[s_off + i]
+        i += 1u64
+    }
+}
+
+/// Options for `apply_rope_partial_freqs`.
+@derive(Copy, std.Eq, std.Show)
+pub struct RopeOptions {
+    pub neox_style: bool = true,
+    pub apply_k: bool = true,
+}
+
+/// Applies RoPE with an optional per-frequency divisor `rope_freqs[j]` (Gemma 4 proportional RoPE).
+pub fn apply_rope_partial_freqs(
+    mut q: [f32],
+    mut k: [f32],
+    pos: u64,
+    head_dim: u64,
+    rope_dim: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    theta: f32,
+    rope_freqs: Option<[f32]>,
+    options: RopeOptions,
+) {
+    let half = rope_dim / 2u64
+    let pos_f = pos.to_f32()
+    let j: u64 = 0u64
+    while j < half {
+        let exponent = (2u64 * j).to_f32() / rope_dim.to_f32()
+        let base_freq = 1.0f32 / std.f32.pow(theta, exponent)
+        let freq = match rope_freqs {
+            .Some(rf) => if j < rf.len() { base_freq / rf[j] } else { base_freq },
+            .None => base_freq,
+        }
+        let sc = std.f32.sin_cos(pos_f * freq)
+        let sin_v = sc.0
+        let cos_v = sc.1
+
+        let i0 = if options.neox_style { j } else { j * 2u64 }
+        let i1 = if options.neox_style { j + half } else { j * 2u64 + 1u64 }
+
+        let h: u64 = 0u64
+        while h < n_heads {
+            let base = h * head_dim
+            let v0 = q[base + i0]
+            let v1 = q[base + i1]
+            q[base + i0] = v0 * cos_v - v1 * sin_v
+            q[base + i1] = v0 * sin_v + v1 * cos_v
+            h += 1u64
+        }
+
+        if options.apply_k {
+            let kh: u64 = 0u64
+            while kh < n_kv_heads {
+                let base = kh * head_dim
+                let v0 = k[base + i0]
+                let v1 = k[base + i1]
+                k[base + i0] = v0 * cos_v - v1 * sin_v
+                k[base + i1] = v0 * sin_v + v1 * cos_v
+                kh += 1u64
+            }
+        }
+        j += 1u64
+    }
+}
+
+/// Applies full or partial Rotary Position Embedding (RoPE) to `q` and `k` at position `pos`.
+///
+/// Supports:
+/// - `rope_dim <= head_dim` (partial RoPE for Phi-3/Phi-2/DeepSeek when `rope_dim < head_dim`).
+/// - `neox_style == false`: interleaved pairs `(2j, 2j+1)` (classic Llama / GGML `NORM`).
+/// - `neox_style == true`: split halves `(j, j + rope_dim/2)` (HuggingFace / Qwen / Gemma / Phi / NeoX).
+pub fn apply_rope_partial(
+    mut q: [f32],
+    mut k: [f32],
+    pos: u64,
+    head_dim: u64,
+    rope_dim: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    theta: f32,
+    neox_style: bool,
+) {
+    let half = rope_dim / 2u64
+    let pos_f = pos.to_f32()
+    let j: u64 = 0u64
+    while j < half {
+        let exponent = (2u64 * j).to_f32() / rope_dim.to_f32()
+        let freq = 1.0f32 / std.f32.pow(theta, exponent)
+        let angle = pos_f * freq
+        let sc = std.f32.sin_cos(angle)
+        let sin_v = sc.0
+        let cos_v = sc.1
+
+        let i0 = if neox_style { j } else { j * 2u64 }
+        let i1 = if neox_style { j + half } else { j * 2u64 + 1u64 }
+
+        let h: u64 = 0u64
+        while h < n_heads {
+            let base = h * head_dim
+            let v0 = q[base + i0]
+            let v1 = q[base + i1]
+            q[base + i0] = v0 * cos_v - v1 * sin_v
+            q[base + i1] = v0 * sin_v + v1 * cos_v
+            h += 1u64
+        }
+
+        let kh: u64 = 0u64
+        while kh < n_kv_heads {
+            let base = kh * head_dim
+            let v0 = k[base + i0]
+            let v1 = k[base + i1]
+            k[base + i0] = v0 * cos_v - v1 * sin_v
+            k[base + i1] = v0 * sin_v + v1 * cos_v
+            kh += 1u64
+        }
+        j += 1u64
+    }
+}
+
+/// Applies Rotary Position Embedding (RoPE) across the full `head_dim`.
+pub fn apply_rope(
+    mut q: [f32],
+    mut k: [f32],
+    pos: u64,
+    head_dim: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    theta: f32,
+    neox_style: bool,
+) {
+    apply_rope_partial(mut q, mut k, pos, head_dim, head_dim, n_heads, n_kv_heads, theta, neox_style)
+}

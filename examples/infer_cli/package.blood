@@ -1,0 +1,10 @@
+Package {
+    name: "infer_cli"
+    version: "0.1.0"
+    entry: "infer_cli.main"
+    caps: [.Fs, .Stdio, .Clock, .Env, .Scheduler]
+    test_caps: [.Fs, .Stdio, .Clock]
+    deps: [
+        Dep { name: "blood_infer", source: .Path { path: "../../pkg/blood_infer" }, caps: [] }
+    ]
+}

@@ -1,0 +1,149 @@
+namespace blood_infer;
+
+priv fn push_gguf_str(mut out: std.bytes.Bytes, s: str) {
+    let b = std.bytes.of_str(s)
+    push_u64_le(mut out, b.len())
+    out.push_bytes(b)
+}
+
+test "SafeTensors parse, read_f32, metadata, and error guards" {
+    let header = "{\"__metadata__\":{\"format\":\"pt\"},\"w\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[0,16]}}"
+    let buf = std.bytes.Bytes.new()
+    push_u64_le(mut buf, header.len())
+    buf.push_str(header)
+    push_f32_le(mut buf, 1.5f32)
+    push_f32_le(mut buf, -2.0f32)
+    push_f32_le(mut buf, 3.25f32)
+    push_f32_le(mut buf, 4.0f32)
+
+    let st = SafeTensors.parse(buf.view_of())?
+    assert st.metadata_json is .Some(_)
+    assert st.tensors.len() == 1u64
+    let vals = st.read_f32("w", buf.view_of())?
+    assert vals.len() == 4u64 && vals[0] == 1.5f32 && vals[1] == -2.0f32 && vals[3] == 4.0f32
+
+    // Truncated EOF rejected
+    let bad = try {
+        let _ = SafeTensors.parse(buf.view_of()[0..buf.len() - 4u64])?
+        false
+    } catch { Error { .. } => true }
+    assert bad
+}
+
+test "GGUF v3 parse, metadata arrays, alignment, and bad magic rejection" {
+    let buf = std.bytes.Bytes.new()
+    push_u32_le(mut buf, GGUF_MAGIC)
+    push_u32_le(mut buf, 3u32)  // version
+    push_u64_le(mut buf, 1u64)  // tensor_count
+    push_u64_le(mut buf, 5u64)  // kv_count
+
+    // 1. general.architecture = "llama"
+    push_gguf_str(mut buf, "general.architecture")
+    push_u32_le(mut buf, 8u32)
+    push_gguf_str(mut buf, "llama")
+
+    // 2. general.alignment = 16
+    push_gguf_str(mut buf, "general.alignment")
+    push_u32_le(mut buf, 4u32)
+    push_u32_le(mut buf, 16u32)
+
+    // 3. tokenizer.ggml.add_bos_token = true
+    push_gguf_str(mut buf, "tokenizer.ggml.add_bos_token")
+    push_u32_le(mut buf, 7u32)
+    buf.push_byte(1u8)
+
+    // 4. tokenizer.ggml.tokens = ["<s>", "h", "i", "hi"]
+    push_gguf_str(mut buf, "tokenizer.ggml.tokens")
+    push_u32_le(mut buf, 9u32)
+    push_u32_le(mut buf, 8u32)
+    push_u64_le(mut buf, 4u64)
+    for t in ["<s>", "h", "i", "hi"] {
+        push_gguf_str(mut buf, t)
+    }
+
+    // 5. tokenizer.ggml.scores = [0.0, -1.0, -1.0, 5.0]
+    push_gguf_str(mut buf, "tokenizer.ggml.scores")
+    push_u32_le(mut buf, 9u32)
+    push_u32_le(mut buf, 6u32)
+    push_u64_le(mut buf, 4u64)
+    for sc in [0.0f32, -1.0f32, -1.0f32, 5.0f32] {
+        push_f32_le(mut buf, sc)
+    }
+
+    // Tensor info: "t0", dims=[4], F32, rel_off=0
+    push_gguf_str(mut buf, "t0")
+    push_u32_le(mut buf, 1u32)
+    push_u64_le(mut buf, 4u64)
+    push_u32_le(mut buf, 0u32) // F32
+    push_u64_le(mut buf, 0u64)
+
+    // Pad to 16-byte alignment
+    while (buf.len() % 16u64) != 0u64 {
+        buf.push_byte(0u8)
+    }
+    push_f32_le(mut buf, 7.0f32)
+    push_f32_le(mut buf, 8.0f32)
+    push_f32_le(mut buf, 9.0f32)
+    push_f32_le(mut buf, 10.0f32)
+
+    let g = GgufFile.parse(buf.view_of())?
+    assert g.version == 3u32
+    assert g.alignment == 16u64
+    assert g.get_str("general.architecture") == .Some("llama")
+    assert g.get_bool("tokenizer.ggml.add_bos_token") == .Some(true)
+    let tv = g.read_f32("t0", buf.view_of())?
+    assert tv.len() == 4u64 && tv[0] == 7.0f32 && tv[3] == 10.0f32
+
+    // Tokenizer loads directly from GGUF metadata and merges "h"+"i" -> "hi"
+    let tok = Tokenizer.from_gguf(g)?
+    let ids = tok.encode("hi")
+    assert ids.len() == 1u64 && ids[0] == 3u64
+    assert tok.decode(ids.view_of()) == "hi"
+
+    // Bad magic rejected
+    let bad = try {
+        let _ = GgufFile.parse(std.bytes.of_str("NOPE12345678901234567890"))?
+        false
+    } catch { Error { .. } => true }
+    assert bad
+}
+
+test "BPE tokenizer handles SentencePiece spaces and byte fallback" {
+    let vocab: Vec<str> = ["<s>", "</s>", "h", "e", "l", "o", "▁", "he", "ll", "lo", "<0x21>"]
+    let scores: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 10.0f32, 8.0f32, 9.0f32, 0.0f32]
+    let types: Vec<i32> = [3i32, 3i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 1i32, 6i32]
+    let tok = Tokenizer.new(
+        move vocab,
+        move scores,
+        move types,
+        TokenizerConfig { bos_id: .Some(0u64), eos_id: .Some(1u64), add_bos: true, sp_space_prefix: true },
+    )
+    let ids = tok.encode("hello !")
+    assert ids[0] == 0u64 // BOS
+    let decoded = tok.decode(ids.view_of())
+    assert decoded == "hello !"
+}
+
+test "Sampler greedy, repetition penalty, top_k, top_p determinism" {
+    let logits: [f32; 4] = [0.1f32, 5.0f32, 2.0f32, -1.0f32]
+    assert argmax(logits) == 1u64
+
+    let greedy = Sampler.new(SamplerConfig.greedy())
+    assert greedy.sample(logits, []) == 1u64
+
+    // Strong repetition penalty suppresses token 1 -> picks token 2
+    let rep = Sampler.new(SamplerConfig { temperature: 0.0f32, repetition_penalty: 4.0f32, ..SamplerConfig.greedy() })
+    assert rep.sample(logits, [1u64]) == 2u64
+
+    // Same seed produces identical sampled sequence under temperature/top-k/top-p
+    let s1 = Sampler.new(SamplerConfig { temperature: 1.0f32, top_k: 2u64, top_p: 0.95f32, seed: 12345u64, repetition_penalty: 1.0f32 })
+    let s2 = Sampler.new(SamplerConfig { temperature: 1.0f32, top_k: 2u64, top_p: 0.95f32, seed: 12345u64, repetition_penalty: 1.0f32 })
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let t1 = s1.sample([1.0f32, 1.2f32, 0.9f32, -5.0f32], [])
+        let t2 = s2.sample([1.0f32, 1.2f32, 0.9f32, -5.0f32], [])
+        assert t1 == t2
+        assert t1 == 0u64 || t1 == 1u64 // top_k = 2 excludes 2 & 3
+        i += 1u64
+    }
+}

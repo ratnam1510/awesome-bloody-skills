@@ -1,0 +1,190 @@
+/// Zero-copy SafeTensors binary format parser (`caps: []`).
+///
+/// Format: 8-byte LE header length `N`, `N` bytes of UTF-8 JSON header mapping tensor names
+/// to `{ "dtype": "...", "shape": [...], "data_offsets": [start, end] }`, followed by packed
+/// little-endian tensor bytes starting at `8 + N`.
+namespace blood_infer;
+
+/// Metadata for one tensor stored inside a SafeTensors buffer.
+@derive(std.Eq, std.Show)
+pub struct TensorMeta {
+    pub name: str,
+    pub dtype: DType,
+    pub shape: Vec<u64>,
+    /// Absolute byte offset from the start of the SafeTensors file buffer.
+    pub offset: u64,
+    /// Exact byte length of the tensor payload (`end - start`).
+    pub len: u64,
+}
+
+pub fn TensorMeta.num_elems(t: TensorMeta) -> u64 {
+    let total: u64 = 1u64
+    for d in t.shape {
+        total *= d
+    }
+    total
+}
+
+/// Parsed SafeTensors directory (holds offsets only; never copies tensor payloads).
+@derive(std.Eq, std.Show)
+pub struct SafeTensors {
+    pub data_start: u64,
+    pub tensors: Vec<TensorMeta>,
+    pub metadata_json: Option<str> = .None,
+}
+
+/// Maximum accepted SafeTensors JSON header size (100 MiB).
+pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 104_857_600u64
+
+priv fn parse_st_dtype(name: str) -> DType fails { Error } {
+    if name == "F32" { return .F32 }
+    if name == "F16" { return .F16 }
+    if name == "BF16" { return .BF16 }
+    if name == "F64" { return .F64 }
+    if name == "I8" { return .I8 }
+    if name == "I16" { return .I16 }
+    if name == "I32" { return .I32 }
+    if name == "I64" { return .I64 }
+    if name == "U8" { return .U8 }
+    if name == "U16" { return .U16 }
+    if name == "U32" { return .U32 }
+    if name == "U64" { return .U64 }
+    if name == "BOOL" { return .Bool }
+    fail Error.unsupported_dtype("unsupported SafeTensors dtype: $name")
+}
+
+/// Parses the SafeTensors header and validates every tensor offset against `data.len()`.
+pub fn SafeTensors.parse(data: [u8]) -> SafeTensors fails { Error } {
+    if data.len() < 8u64 {
+        fail Error.invalid_format("SafeTensors buffer smaller than 8-byte header length")
+    }
+    let header_len = read_u64_le(data, 0u64)
+    if header_len == 0u64 || header_len > MAX_SAFETENSORS_HEADER_BYTES {
+        fail Error.invalid_format("invalid SafeTensors header length: $header_len")
+    }
+    let data_start = std.u64.checked_add(8u64, header_len) catch {
+        std.Overflow { .. } => fail Error.out_of_bounds("SafeTensors header length overflow"),
+    }
+    if data_start > data.len() {
+        fail Error.out_of_bounds("SafeTensors header extends past EOF")
+    }
+    let header_slice: [u8] = data[8u64..data_start]
+    let header_str = std.text.from_utf8_slice(header_slice) catch {
+        std.Malformed { .. } => fail Error.invalid_utf8("SafeTensors header is not valid UTF-8"),
+    }
+    let doc = std.json.Doc.parse(header_str) catch {
+        std.json.Bad { .. } => fail Error.invalid_format("SafeTensors header is not valid JSON"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Error.invalid_format("SafeTensors header root must be a JSON object")
+    }
+
+    let tensors: Vec<TensorMeta> = []
+    let metadata_json: Option<str> = .None
+    let it = root.fields()
+    loop {
+        match it.next(root) {
+            .Some(field) => {
+                let name = field.key_str()
+                if name == "__metadata__" {
+                    metadata_json = .Some(field.value.encode())
+                    continue
+                }
+                let node = field.value
+                if !node.is_object() {
+                    fail Error.invalid_format("SafeTensors entry '$name' must be an object")
+                }
+                let dtype_str = match node.get("dtype") {
+                    .Some(dn) => dn.as_str() ?? fail Error.invalid_format("tensor '$name' dtype must be string"),
+                    .None => fail Error.invalid_format("tensor '$name' missing dtype"),
+                }
+                let dtype = parse_st_dtype(dtype_str)?
+
+                let shape: Vec<u64> = []
+                let num_elems: u64 = 1u64
+                match node.get("shape") {
+                    .Some(sn) => {
+                        if !sn.is_array() {
+                            fail Error.invalid_shape("tensor '$name' shape must be an array")
+                        }
+                        let sit = sn.elems()
+                        loop {
+                            match sit.next(sn) {
+                                .Some(dim_node) => {
+                                    let dim = dim_node.as_u64() ?? fail Error.invalid_shape("tensor '$name' dim must be non-negative integer")
+                                    num_elems = std.u64.checked_mul(num_elems, dim) catch {
+                                        std.Overflow { .. } => fail Error.invalid_shape("tensor '$name' element count overflow"),
+                                    }
+                                    shape.push(dim)
+                                }
+                                .None => break,
+                            }
+                        }
+                    }
+                    .None => fail Error.invalid_format("tensor '$name' missing shape"),
+                }
+
+                let offs = match node.get("data_offsets") {
+                    .Some(on) => {
+                        if !on.is_array() || on.len() != 2u64 {
+                            fail Error.invalid_format("tensor '$name' data_offsets must be [start, end]")
+                        }
+                        let s = match on.at(0u64) {
+                            .Some(v) => v.as_u64() ?? fail Error.invalid_format("tensor '$name' start offset must be integer"),
+                            .None => fail Error.invalid_format("tensor '$name' missing start offset"),
+                        }
+                        let e = match on.at(1u64) {
+                            .Some(v) => v.as_u64() ?? fail Error.invalid_format("tensor '$name' end offset must be integer"),
+                            .None => fail Error.invalid_format("tensor '$name' missing end offset"),
+                        }
+                        (s, e)
+                    }
+                    .None => fail Error.invalid_format("tensor '$name' missing data_offsets"),
+                }
+                if offs.1 < offs.0 {
+                    fail Error.out_of_bounds("tensor '$name' has end < start")
+                }
+                let span_len = offs.1 - offs.0
+                let expected = dtype.byte_size(num_elems)?
+                if span_len != expected {
+                    fail Error.invalid_shape("tensor '$name' byte size $span_len does not match expected $expected")
+                }
+                let abs_off = std.u64.checked_add(data_start, offs.0) catch {
+                    std.Overflow { .. } => fail Error.out_of_bounds("tensor '$name' offset overflow"),
+                }
+                let abs_end = std.u64.checked_add(abs_off, span_len) catch {
+                    std.Overflow { .. } => fail Error.out_of_bounds("tensor '$name' end offset overflow"),
+                }
+                if abs_end > data.len() {
+                    fail Error.out_of_bounds("tensor '$name' extends past EOF")
+                }
+                tensors.push(TensorMeta {
+                    name,
+                    dtype,
+                    shape,
+                    offset: abs_off,
+                    len: span_len,
+                })
+            }
+            .None => break,
+        }
+    }
+    SafeTensors { data_start, tensors, metadata_json }
+}
+
+/// Looks up tensor metadata by exact name.
+pub fn SafeTensors.get(st: SafeTensors, name: str) -> Option<TensorMeta> {
+    for t in st.tensors {
+        if t.name == name {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+/// Decodes a named tensor as an owned `Vec<f32>`.
+pub fn SafeTensors.read_f32(st: SafeTensors, name: str, data: [u8]) -> Vec<f32> fails { Error } {
+    let t = st.get(name) ?? fail Error.missing_tensor("missing SafeTensors tensor: $name")
+    decode_tensor_f32(data, t.offset, t.dtype, t.num_elems())?
+}
