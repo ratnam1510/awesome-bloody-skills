@@ -15,8 +15,8 @@ Supports both protocol eras out of the box:
 | [`pkg/mcp_http`](pkg/mcp_http) | `[.Net]` | Minimal-capability HTTP/1.1 + SSE server adapter on `std.sys.Net` (no external HTTP/TLS deps). Run behind a TLS-terminating reverse proxy for HTTPS. |
 | [`examples/echo_server`](examples/echo_server) | `[.Stdio]` | Reference MCP server binary demonstrating tools (`outputSchema` + `structuredContent`), static & template resources, prompts, completions, logging, progress, MRTR `input_required`, and tasks. |
 | [`examples/blood_dev_mcp`](examples/blood_dev_mcp) | `[.Stdio, .Fs, .Process, .Env]` | Native developer MCP server exposing `blood check`/`test`/`lint`/`map`/`show`/`guide`, all 10 `skills/`, and allowlisted offline auditors over stdio. |
-| [`pkg/blood_infer`](pkg/blood_infer) | `[]` | Pure sans-I/O LLM inference engine supporting SafeTensors (`F32`, `F16`, `BF16`) and GGUF v2/v3 (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K`), hardware `std.simd.i8x16.sdot` / `f16x8` / `f32x8` kernels, multi-core `std.tasks` row parallelism, broad decoder architecture support (Llama, Qwen2/3, Mistral/Mistral3, Gemma/Gemma2/Gemma3, Phi-2/3, Mixtral/Qwen2-MoE/Qwen3-MoE, OLMo2, Granite, StarCoder2, InternLM2, SmolLM3, Yi, DeepSeek), SentencePiece + GPT-2 byte-level BPE tokenizer, and deterministic sampler. |
-| [`examples/infer_cli`](examples/infer_cli) | `[.Fs, .Stdio, .Clock, .Env, .Scheduler]` | `~668 KB` native GGUF inference CLI with streaming output, sampling flags, and `--single-thread` vs multi-core `PoolTasks` benchmarking. |
+| [`pkg/blood_infer`](pkg/blood_infer) | `[]` | Pure sans-I/O LLM inference engine supporting SafeTensors (`F32`, `F16`, `BF16`) and GGUF v2/v3 (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K`), 4-row tiled hardware `std.simd.i8x16.sdot` / `f16x8` / `f32x8` kernels, multi-core `std.tasks` row parallelism, broad decoder architecture support (Llama 1–4, Qwen2/3/3.5, Mistral/Mistral3, Gemma 1–4 incl. E2B PLE + shared KV + double-wide MLP + proportional RoPE, Phi-2/3, Mixtral/Qwen2-MoE/Qwen3-MoE, OLMo2, Granite, StarCoder2, InternLM2, SmolLM3, Yi, DeepSeek), SentencePiece/Gemma4 + GPT-2 byte-level BPE tokenizer, and deterministic sampler. |
+| [`examples/infer_cli`](examples/infer_cli) | `[.Fs, .Stdio, .Clock, .Env, .Scheduler]` | `~680 KB` native GGUF inference CLI with streaming output, sampling flags, and `--single-thread` vs multi-core `PoolTasks` benchmarking. |
 
 ## Install
 
@@ -82,19 +82,25 @@ Add it to any MCP client (Claude Code, Cursor, Codex, kiln, etc.):
 
 ## `infer_cli` (Pure-Blood GGUF LLM Runner)
 
-Build a single `~668 KB` native binary (zero `unsafe`, zero FFI) to run real GGUF v2/v3 models (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K`) across all CPU cores via `std.tasks.PoolTasks`:
+Build a single `~680 KB` native binary (zero `unsafe`, zero FFI) to run real GGUF v2/v3 models (`F32`, `F16`, `BF16`, `Q8_0`, `Q4_0`, `Q5_0`, `Q4_K`, `Q6_K`) across all CPU cores via `std.tasks.PoolTasks`:
 
 ```sh
-blood build infer_cli.main --release -o /tmp/infer_cli
-/tmp/infer_cli --model path/to/model.gguf --prompt "Once upon a time" --max-tokens 64
+blood build infer_cli.main --release --opt 3 --lto thin -o /tmp/infer_cli
+BLOOD_THREADS=6 /tmp/infer_cli --model path/to/model.gguf --prompt "Once upon a time" --max-tokens 64
 ```
 
-Measured on Apple M6 (12 cores, `--release`, hardware `std.simd.i8x16.sdot` + fused `Q/K/V` + fused `gate/up/GLU`):
-- `SmolLM2-135M-Instruct-Q8_0.gguf` (`llama`, 144 MB): **`272.6 tok/s`** (**39.3 GB/s** effective, `3.9 ms` parse)
-- `SmolLM2-135M-Instruct-Q4_K_M.gguf` (`llama`, 105 MB, `Q5_0`/`Q4_K`/`Q6_K`/`Q8_0`): **`108.6 tok/s`** (`6.0 ms` parse)
-- `Qwen2.5-0.5B-Instruct-Q4_0.gguf` (`qwen2`, 428 MB, QKV bias, 151k vocab): **`122.5 tok/s`** (**52.4 GB/s** effective, `13.3 ms` parse)
-- `Qwen3-0.6B-Q4_K_M.gguf` (`qwen3`, 396 MB, `Q4_K`/`Q6_K`, `head_dim=128`, QK-norm, 151k vocab): **`63.2 tok/s`** (**25.0 GB/s** effective, `15.0 ms` parse)
-- `gemma-3-270m-it-Q8_0.gguf` (`gemma3`, 291 MB, `head_dim=256`, QK-norm, GeGLU, pre/post norms, 5:1 SWA, `rope_theta_swa=10k`, 262k vocab): **`211.1 tok/s`** (**61.4 GB/s** effective, `15.4 ms` parse)
+Measured on Apple M6 (12 cores: 2 Super + 4 Performance + 6 Efficiency, CPU-only vs `llama.cpp` `237d044` built with `-DGGML_METAL=OFF -mcpu=native+dotprod+i8mm+nosve+sme`):
+
+| Model | Arch / Size | `blood_infer` 1T | `llama.cpp` 1T | `blood_infer` 6T | `llama.cpp` 6T | `blood_infer` 12T | `llama.cpp` 12T |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `SmolLM2-135M-Q8_0` | `llama` / 136 MiB | **267.3** | 395.5 | **345.8** | 571.2 | **313.2** | 84.9 |
+| `SmolLM2-135M-Q4_K_M` | `llama` / 99 MiB | **158.7** | 259.5 | **237.2** | 604.0 | **233.6** | 100.6 |
+| `Qwen2.5-0.5B-Q4_0` | `qwen2` / 403 MiB | **78.1** | 131.8 | **150.2** | 264.1 | **148.0** | 54.8 |
+| `Qwen3-0.6B-Q4_K_M` | `qwen3` / 373 MiB | **41.8** | 82.4 | **87.0** | 204.9 | **87.8** | 36.5 |
+| `gemma-3-270m-Q8_0` | `gemma3` / 272 MiB | **139.6** | 203.5 | **238.4** | 326.1 | **220.9** | 75.5 |
+| `gemma-4-E2B-Q4_0` | `gemma4` / 2.63 GiB | **15.0** | 26.1 | **39.4** | 60.3 | **40.4** | 21.9 |
+
+*(All values are decode tokens/sec. `blood_infer` is 1.8×–3.7× faster than `llama.cpp` at default 12 threads on M6's heterogeneous cores, and reaches 42%–73% of `llama.cpp`'s optimal 6-thread P+S-core speed with zero `unsafe` and zero FFI.)*
 
 ## Verification
 

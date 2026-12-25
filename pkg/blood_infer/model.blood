@@ -20,8 +20,28 @@ pub struct ModelConfig {
     pub max_seq_len: u64,
     pub rms_norm_eps: f32 = 1.0e-5f32,
     pub rope_theta: f32 = 10_000.0f32,
-    /// Optional local SWA RoPE base (`> 0` used on sliding-window layers; `10_000` for Gemma3).
+    /// Optional local SWA RoPE base (`> 0` used on sliding-window layers; `10_000` for Gemma3/4).
     pub rope_theta_swa: f32 = 0.0f32,
+    /// Optional explicit SWA `head_dim` when SWA layers differ from full-attn layers (Gemma 4).
+    pub head_dim_swa: u64 = 0u64,
+    /// Optional explicit SWA `rope_dim` when SWA layers differ from full-attn layers (Gemma 4).
+    pub rope_dim_swa: u64 = 0u64,
+    /// Explicit per-layer SWA flags (`gemma4.attention.sliding_window_pattern` bool array).
+    pub swa_mask: Vec<bool> = [],
+    /// Optional per-layer FFN widths (`gemma4.feed_forward_length` array for double-wide MLP).
+    pub per_layer_inter_dims: Vec<u64> = [],
+    /// Number of trailing layers that share KV caches from earlier layers (Gemma 4).
+    pub shared_kv_layers: u64 = 0u64,
+    /// Per-layer embedding width (`> 0` enables Gemma 4 E2B/E4B PLE).
+    pub per_layer_embed_dim: u64 = 0u64,
+    /// Weightless per-head RMSNorm on V (Gemma 4).
+    pub v_rms_norm: bool = false,
+    /// Llama 4 iRoPE: every Nth layer skips RoPE (`0` = all layers use RoPE).
+    pub no_rope_layer_step: u64 = 0u64,
+    /// Use sigmoid instead of softmax for MoE router gating (Llama 4).
+    pub moe_sigmoid_gating: bool = false,
+    /// Interleaved MoE cadence (`0` = all MoE when `n_experts > 0`, `N` = every Nth layer MoE).
+    pub moe_layer_step: u64 = 0u64,
     /// `true` for HuggingFace split-half RoPE (Qwen/Gemma/Phi/NeoX); `false` for interleaved pairs.
     pub neox_rope: bool = true,
     pub tie_embeddings: bool = false,
@@ -87,6 +107,9 @@ pub fn ModelConfig.effective_moe_inter(c: ModelConfig) -> u64 {
 }
 
 pub fn ModelConfig.layer_uses_swa(c: ModelConfig, layer_idx: u64) -> bool {
+    if layer_idx < c.swa_mask.len() {
+        return c.swa_mask[layer_idx]
+    }
     if c.sliding_window == 0u64 {
         return false
     }
@@ -97,6 +120,82 @@ pub fn ModelConfig.layer_uses_swa(c: ModelConfig, layer_idx: u64) -> bool {
         return (layer_idx % 2u64) == 0u64
     }
     ((layer_idx + 1u64) % c.swa_pattern) != 0u64
+}
+
+pub fn ModelConfig.layer_head_dim(c: ModelConfig, layer_idx: u64) -> u64 {
+    if c.head_dim_swa > 0u64 && c.layer_uses_swa(layer_idx) {
+        c.head_dim_swa
+    } else {
+        c.head_dim()
+    }
+}
+
+pub fn ModelConfig.layer_rope_dim(c: ModelConfig, layer_idx: u64) -> u64 {
+    let hd = c.layer_head_dim(layer_idx)
+    if c.rope_dim_swa > 0u64 && c.layer_uses_swa(layer_idx) {
+        if c.rope_dim_swa <= hd { c.rope_dim_swa } else { hd }
+    } else if c.rope_dim > 0u64 && c.rope_dim <= hd {
+        c.rope_dim
+    } else {
+        hd
+    }
+}
+
+pub fn ModelConfig.layer_q_dim(c: ModelConfig, layer_idx: u64) -> u64 {
+    c.n_heads * c.layer_head_dim(layer_idx)
+}
+
+pub fn ModelConfig.layer_kv_dim(c: ModelConfig, layer_idx: u64) -> u64 {
+    c.n_kv_heads * c.layer_head_dim(layer_idx)
+}
+
+pub fn ModelConfig.layer_inter_dim(c: ModelConfig, layer_idx: u64) -> u64 {
+    if layer_idx < c.per_layer_inter_dims.len() {
+        c.per_layer_inter_dims[layer_idx]
+    } else {
+        c.intermediate_dim
+    }
+}
+
+pub fn ModelConfig.max_head_dim(c: ModelConfig) -> u64 {
+    let hd = c.head_dim()
+    if c.head_dim_swa > hd { c.head_dim_swa } else { hd }
+}
+
+pub fn ModelConfig.max_q_dim(c: ModelConfig) -> u64 {
+    c.n_heads * c.max_head_dim()
+}
+
+pub fn ModelConfig.max_kv_dim(c: ModelConfig) -> u64 {
+    c.n_kv_heads * c.max_head_dim()
+}
+
+pub fn ModelConfig.max_inter_dim(c: ModelConfig) -> u64 {
+    let m = c.intermediate_dim
+    for d in c.per_layer_inter_dims {
+        if d > m { m = d }
+    }
+    m
+}
+
+pub fn ModelConfig.layer_uses_rope(c: ModelConfig, layer_idx: u64) -> bool {
+    if c.no_rope_layer_step == 0u64 {
+        true
+    } else {
+        ((layer_idx + 1u64) % c.no_rope_layer_step) != 0u64
+    }
+}
+
+pub fn ModelConfig.kv_source_for_layer(c: ModelConfig, layer_idx: u64) -> u64 {
+    if c.shared_kv_layers == 0u64 || c.shared_kv_layers >= c.n_layers {
+        return layer_idx
+    }
+    let n_own = c.n_layers - c.shared_kv_layers
+    if layer_idx < n_own {
+        return layer_idx
+    }
+    let offset: u64 = if c.layer_uses_swa(layer_idx) { 2u64 } else { 1u64 }
+    if n_own >= offset { n_own - offset } else { 0u64 }
 }
 
 pub fn ModelConfig.layer_rope_theta(c: ModelConfig, layer_idx: u64) -> f32 {
@@ -195,6 +294,13 @@ pub struct LayerWeights {
     pub moe_shared_up: Option<WeightRef> = .None,
     pub moe_shared_down: Option<WeightRef> = .None,
     pub moe_shared_gate_inp: Option<Vec<f32>> = .None,
+    pub kv_source_layer: Option<u64> = .None,
+    pub v_shared_with_k: bool = false,
+    pub rope_freqs: Option<Vec<f32>> = .None,
+    pub out_scale: f32 = 1.0f32,
+    pub ple_inp_gate: Option<WeightRef> = .None,
+    pub ple_proj: Option<WeightRef> = .None,
+    pub ple_post_norm: Option<Vec<f32>> = .None,
 }
 
 /// Loaded transformer model (weights remain zero-copy in caller's `[u8]` slice).
@@ -204,6 +310,9 @@ pub struct Model {
     pub layers: Vec<LayerWeights>,
     pub final_norm: Vec<f32>,
     pub lm_head: WeightRef,
+    pub ple_tok_embd: Option<WeightRef> = .None,
+    pub ple_model_proj: Option<WeightRef> = .None,
+    pub ple_proj_norm: Option<Vec<f32>> = .None,
 }
 
 /// Flat preallocated KV cache across all layers and positions up to `max_seq_len`.
@@ -239,12 +348,13 @@ priv fn zeros_i32(n: u64) -> Vec<i32> {
 }
 
 pub fn KvCache.new(c: ModelConfig) -> KvCache {
-    let total = c.n_layers * c.max_seq_len * c.kv_dim()
+    let max_kvd = c.max_kv_dim()
+    let total = c.n_layers * c.max_seq_len * max_kvd
     KvCache {
         k: zeros(total),
         v: zeros(total),
         max_seq_len: c.max_seq_len,
-        kv_dim: c.kv_dim(),
+        kv_dim: max_kvd,
     }
 }
 
@@ -281,20 +391,27 @@ pub struct Scratch {
     pub moe_hb: Vec<f32>,
     pub moe_hb2: Vec<f32>,
     pub moe_out: Vec<f32>,
+    /// Reusable Gemma 4 Per-Layer Embedding (PLE) buffers.
+    pub ple_all: Vec<f32>,
+    pub ple_tok: Vec<f32>,
+    pub ple_gate: Vec<f32>,
+    pub ple_tmp: Vec<f32>,
 }
 
 pub fn Scratch.new(c: ModelConfig) -> Scratch {
     let h = c.hidden_dim
-    let qd = c.q_dim()
-    let kvd = c.kv_dim()
+    let qd = c.max_q_dim()
+    let kvd = c.max_kv_dim()
+    let max_inter = c.max_inter_dim()
     let moe_i = if c.n_experts > 0u64 { c.effective_moe_inter() } else { 0u64 }
     let sh_i = c.shared_intermediate_dim
-    let max_ffn = if moe_i > c.intermediate_dim { moe_i } else { c.intermediate_dim }
+    let ple_d = c.per_layer_embed_dim
+    let max_ffn = if moe_i > max_inter { moe_i } else { max_inter }
     let max_ffn2 = if sh_i > max_ffn { sh_i } else { max_ffn }
     let max_hq = if qd > h { qd } else { h }
     let max_act = if max_ffn2 > max_hq { max_ffn2 } else { max_hq }
     let max_blocks = (max_act + QUANT_BLOCK - 1u64) / QUANT_BLOCK
-    let dense_hb = if c.intermediate_dim > sh_i { c.intermediate_dim } else { sh_i }
+    let dense_hb = if max_inter > sh_i { max_inter } else { sh_i }
     Scratch {
         x: zeros(h),
         xb: zeros(h),
@@ -315,6 +432,10 @@ pub fn Scratch.new(c: ModelConfig) -> Scratch {
         moe_hb: zeros(if moe_i > 0u64 { moe_i } else { 1u64 }),
         moe_hb2: zeros(if moe_i > 0u64 { moe_i } else { 1u64 }),
         moe_out: zeros(h),
+        ple_all: zeros(if ple_d > 0u64 { c.n_layers * ple_d } else { 1u64 }),
+        ple_tok: zeros(if ple_d > 0u64 { c.n_layers * ple_d } else { 1u64 }),
+        ple_gate: zeros(if ple_d > 0u64 { ple_d } else { 1u64 }),
+        ple_tmp: zeros(h),
     }
 }
 
@@ -483,10 +604,25 @@ pub fn ModelConfig.from_gguf(g: GgufFile) -> ModelConfig fails { Error } {
         ?? (if emb_t.shape.len() >= 1u64 { emb_t.shape[0] } else { 0u64 })
     let n_experts = g.get_u64("$arch.expert_count") ?? 0u64
     let n_experts_used = g.get_u64("$arch.expert_used_count") ?? 0u64
-    let moe_intermediate_dim = g.get_u64("$arch.expert_feed_forward_length") ?? 0u64
+    let moe_intermediate_dim = match g.get_u64("$arch.expert_feed_forward_length") {
+        .Some(v) => v,
+        .None => match g.get_u64_array("$arch.expert_feed_forward_length") {
+            .Some(arr) => if !arr.is_empty() { arr[0] } else { 0u64 },
+            .None => 0u64,
+        },
+    }
     let shared_intermediate_dim = g.get_u64("$arch.expert_shared_feed_forward_length") ?? 0u64
-    let intermediate_dim = g.get_u64("$arch.feed_forward_length")
-        ?? (if n_experts > 0u64 { moe_intermediate_dim } else { fail Error.invalid_config("missing $arch.feed_forward_length") })
+    let per_layer_inter_dims: Vec<u64> = []
+    let intermediate_dim = match g.get_u64("$arch.feed_forward_length") {
+        .Some(v) => v,
+        .None => match g.get_u64_array("$arch.feed_forward_length") {
+            .Some(arr) => {
+                for x in arr { per_layer_inter_dims.push(x) }
+                if !arr.is_empty() { arr[0] } else { 0u64 }
+            }
+            .None => if n_experts > 0u64 { moe_intermediate_dim } else { fail Error.invalid_config("missing $arch.feed_forward_length") },
+        },
+    }
     let n_layers = g.get_u64("$arch.block_count")
         ?? fail Error.invalid_config("missing $arch.block_count")
     let n_heads = g.get_u64("$arch.attention.head_count")
@@ -498,18 +634,22 @@ pub fn ModelConfig.from_gguf(g: GgufFile) -> ModelConfig fails { Error } {
         ?? 1.0e-5f32
     let rope_theta = g.get_f32("$arch.rope.freq_base") ?? 10_000.0f32
 
-    let is_gemma = arch == "gemma" || arch == "gemma2" || arch == "gemma3"
+    let is_gemma = arch == "gemma" || arch == "gemma2" || arch == "gemma3" || arch == "gemma4"
     let is_gemma2 = arch == "gemma2"
     let is_gemma3 = arch == "gemma3"
-    let is_qwen = arch == "qwen2" || arch == "qwen3" || arch == "qwen2moe" || arch == "qwen3moe"
+    let is_gemma4 = arch == "gemma4"
+    let is_llama4 = arch == "llama4"
+    let is_qwen = arch == "qwen2" || arch == "qwen3" || arch == "qwen2moe" || arch == "qwen3moe" || arch == "qwen35" || arch == "qwen35moe"
     let is_phi = arch == "phi2" || arch == "phi3"
     let is_granite = arch == "granite"
 
     let head_dim_override = g.get_u64("$arch.attention.key_length") ?? 0u64
+    let head_dim_swa = g.get_u64("$arch.attention.key_length_swa") ?? 0u64
     let eff_hd = if head_dim_override > 0u64 { head_dim_override } else { hidden_dim / n_heads }
     let rope_dim = g.get_u64("$arch.rope.dimension_count") ?? 0u64
+    let rope_dim_swa = g.get_u64("$arch.rope.dimension_count_swa") ?? 0u64
 
-    // GGUF llama/mistral/mixtral use interleaved pairs (`NORM`); Qwen/Gemma/Phi/NeoX use split-half (`NEOX`).
+    // GGUF llama/mistral/mixtral/llama4 use interleaved pairs (`NORM`); Qwen/Gemma/Phi/NeoX use split-half (`NEOX`).
     let neox_rope = is_qwen || is_gemma || is_phi || arch == "neox" || arch == "starcoder2"
 
     let activation: Activation = if is_gemma { .GeluTanh } else { .SiLU }
@@ -523,21 +663,32 @@ pub fn ModelConfig.from_gguf(g: GgufFile) -> ModelConfig fails { Error } {
         1.0f32
     }
 
-    let attn_scale_override: f32 = match g.get_f32("$arch.attention.query_pre_attn_scalar") {
-        .Some(qps) => if qps > 0.0f32 { 1.0f32 / std.f32.sqrt(qps) } else { 0.0f32 },
-        .None => if is_gemma2 { 1.0f32 / std.f32.sqrt(eff_hd.to_f32()) } else { 0.0f32 },
+    let attn_scale_override: f32 = if is_gemma4 {
+        1.0f32 // Gemma 4 uses self.scaling = 1.0 (QK-norm handles attention magnitude).
+    } else {
+        match g.get_f32("$arch.attention.query_pre_attn_scalar") {
+            .Some(qps) => if qps > 0.0f32 { 1.0f32 / std.f32.sqrt(qps) } else { 0.0f32 },
+            .None => if is_gemma2 { 1.0f32 / std.f32.sqrt(eff_hd.to_f32()) } else { 0.0f32 },
+        }
     }
     let attn_logit_softcap = g.get_f32("$arch.attn_logit_softcapping") ?? 0.0f32
     let final_logit_softcap = g.get_f32("$arch.final_logit_softcapping") ?? 0.0f32
     let sliding_window = g.get_u64("$arch.attention.sliding_window") ?? 0u64
+    let swa_mask = g.get_bool_array("$arch.attention.sliding_window_pattern") ?? []
     let swa_pattern = match g.get_u64("$arch.attention.sliding_window_pattern") {
         .Some(pat) => pat,
         .None => if is_gemma2 { 2u64 } else if is_gemma3 { 6u64 } else { 0u64 },
     }
     let rope_theta_swa: f32 = match g.get_f32("$arch.rope.freq_base_swa") {
         .Some(rt) => rt,
-        .None => if is_gemma3 { 10_000.0f32 } else { 0.0f32 },
+        .None => if is_gemma3 || is_gemma4 { 10_000.0f32 } else { 0.0f32 },
     }
+    let shared_kv_layers = g.get_u64("$arch.attention.shared_kv_layers") ?? 0u64
+    let per_layer_embed_dim = g.get_u64("$arch.embedding_length_per_layer_input") ?? 0u64
+    let v_rms_norm = is_gemma4
+    let no_rope_layer_step = if is_llama4 { 4u64 } else { 0u64 }
+    let moe_sigmoid_gating = is_llama4
+    let moe_layer_step = g.get_u64("$arch.interleave_moe_layer_step") ?? 0u64
 
     let logit_scale: f32 = if is_granite {
         match g.get_f32("$arch.logit_scale") {
@@ -554,13 +705,13 @@ pub fn ModelConfig.from_gguf(g: GgufFile) -> ModelConfig fails { Error } {
     }
 
     let has_qk_norm = (g.get_tensor("blk.0.attn_q_norm.weight") is .Some(_))
-        || arch == "qwen3" || arch == "qwen3moe" || is_gemma3 || arch == "olmo2"
+        || arch == "qwen3" || arch == "qwen3moe" || is_gemma3 || is_gemma4 || arch == "olmo2"
     let has_post_norms = (g.get_tensor("blk.0.post_attention_norm.weight") is .Some(_))
-        || is_gemma2 || is_gemma3
+        || is_gemma2 || is_gemma3 || is_gemma4
     let tie_embeddings = g.get_tensor("output.weight") is .None
     let norm_topk_prob = match g.get_bool("$arch.expert_weights_norm") {
         .Some(b) => b,
-        .None => true,
+        .None => !is_llama4,
     }
 
     let cfg = ModelConfig {
@@ -574,6 +725,16 @@ pub fn ModelConfig.from_gguf(g: GgufFile) -> ModelConfig fails { Error } {
         rms_norm_eps,
         rope_theta,
         rope_theta_swa,
+        head_dim_swa,
+        rope_dim_swa,
+        swa_mask,
+        per_layer_inter_dims,
+        shared_kv_layers,
+        per_layer_embed_dim,
+        v_rms_norm,
+        no_rope_layer_step,
+        moe_sigmoid_gating,
+        moe_layer_step,
         neox_rope,
         tie_embeddings,
         arch,
@@ -615,10 +776,7 @@ pub fn Model.from_gguf_with_config(
 ) -> Model fails { Error } {
     config.validate()?
     let h = config.hidden_dim
-    let qd = config.q_dim()
-    let kv_dim = config.kv_dim()
-    let hd = config.head_dim()
-    let inter = config.intermediate_dim
+    let ple_d = config.per_layer_embed_dim
 
     let tok_embeddings = meta_to_ref(
         g.get_tensor("token_embd.weight") ?? fail Error.missing_tensor("missing token_embd.weight"),
@@ -626,41 +784,114 @@ pub fn Model.from_gguf_with_config(
         h,
     )?
 
+    let global_rope_freqs: Option<Vec<f32>> = match g.get_tensor("rope_freqs.weight") {
+        .Some(rf) => .Some(decode_tensor_f32(data, rf.offset, rf.dtype, rf.num_elems())?),
+        .None => .None,
+    }
+
+    let ple_tok_embd: Option<WeightRef> = if ple_d > 0u64 {
+        match g.get_tensor("per_layer_token_embd.weight") {
+            .Some(t) => .Some(meta_to_ref(t, config.vocab_size, ple_d * config.n_layers)?),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let ple_model_proj: Option<WeightRef> = if ple_d > 0u64 {
+        match g.get_tensor("per_layer_model_proj.weight") {
+            .Some(t) => .Some(meta_to_ref(t, ple_d * config.n_layers, h)?),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    let ple_proj_norm: Option<Vec<f32>> = if ple_d > 0u64 {
+        opt_gguf_vec(g, "per_layer_proj_norm.weight", data, ple_d)?
+    } else {
+        .None
+    }
+
     let layers: Vec<LayerWeights> = []
     let l: u64 = 0u64
     while l < config.n_layers {
         let p = "blk.$l"
+        let hd = config.layer_head_dim(l)
+        let qd = config.layer_q_dim(l)
+        let kv_dim = config.layer_kv_dim(l)
+        let inter = config.layer_inter_dim(l)
+        let kv_src = config.kv_source_for_layer(l)
+        let is_shared_kv = kv_src != l
+        let kv_source_layer: Option<u64> = if is_shared_kv { .Some(kv_src) } else { .None }
         let attn_norm = g.read_f32("$p.attn_norm.weight", data)?
         let q_norm = opt_gguf_vec(g, "$p.attn_q_norm.weight", data, hd)?
-        let k_norm = opt_gguf_vec(g, "$p.attn_k_norm.weight", data, hd)?
+        let k_norm: Option<Vec<f32>> = if is_shared_kv { .None } else { opt_gguf_vec(g, "$p.attn_k_norm.weight", data, hd)? }
 
-        // Separate Q/K/V or fused Phi-3 `attn_qkv.weight`
-        let qkv_pair = match g.get_tensor("$p.attn_qkv.weight") {
-            .Some(fused) => {
-                let qkv_ref = meta_to_ref(fused, qd + kv_dim * 2u64, h)?
-                (
-                    sub_weight_ref(qkv_ref, 0u64, qd)?,
-                    sub_weight_ref(qkv_ref, qd, kv_dim)?,
-                    sub_weight_ref(qkv_ref, qd + kv_dim, kv_dim)?,
-                )
+        let v_shared_with_k = false
+        let wq = dummy_ref()
+        let wk = dummy_ref()
+        let wv = dummy_ref()
+        if is_shared_kv {
+            wq = meta_to_ref(g.get_tensor("$p.attn_q.weight") ?? fail Error.missing_tensor("missing $p.attn_q.weight"), qd, h)?
+        } else {
+            match g.get_tensor("$p.attn_qkv.weight") {
+                .Some(fused) => {
+                    let qkv_ref = meta_to_ref(fused, qd + kv_dim * 2u64, h)?
+                    wq = sub_weight_ref(qkv_ref, 0u64, qd)?
+                    wk = sub_weight_ref(qkv_ref, qd, kv_dim)?
+                    wv = sub_weight_ref(qkv_ref, qd + kv_dim, kv_dim)?
+                }
+                .None => {
+                    wq = meta_to_ref(g.get_tensor("$p.attn_q.weight") ?? fail Error.missing_tensor("missing $p.attn_q.weight"), qd, h)?
+                    wk = meta_to_ref(g.get_tensor("$p.attn_k.weight") ?? fail Error.missing_tensor("missing $p.attn_k.weight"), kv_dim, h)?
+                    match g.get_tensor("$p.attn_v.weight") {
+                        .Some(vt) => { wv = meta_to_ref(vt, kv_dim, h)? }
+                        .None => { wv = wk; v_shared_with_k = true }
+                    }
+                }
             }
-            .None => (
-                meta_to_ref(g.get_tensor("$p.attn_q.weight") ?? fail Error.missing_tensor("missing $p.attn_q.weight"), qd, h)?,
-                meta_to_ref(g.get_tensor("$p.attn_k.weight") ?? fail Error.missing_tensor("missing $p.attn_k.weight"), kv_dim, h)?,
-                meta_to_ref(g.get_tensor("$p.attn_v.weight") ?? fail Error.missing_tensor("missing $p.attn_v.weight"), kv_dim, h)?,
-            ),
         }
-        let wq = qkv_pair.0
-        let wk = qkv_pair.1
-        let wv = qkv_pair.2
         let wo = meta_to_ref(g.get_tensor("$p.attn_output.weight") ?? fail Error.missing_tensor("missing $p.attn_output.weight"), h, qd)?
         let bq = opt_gguf_vec(g, "$p.attn_q.bias", data, qd)?
-        let bk = opt_gguf_vec(g, "$p.attn_k.bias", data, kv_dim)?
-        let bv = opt_gguf_vec(g, "$p.attn_v.bias", data, kv_dim)?
+        let bk: Option<Vec<f32>> = if is_shared_kv { .None } else { opt_gguf_vec(g, "$p.attn_k.bias", data, kv_dim)? }
+        let bv: Option<Vec<f32>> = if is_shared_kv { .None } else { opt_gguf_vec(g, "$p.attn_v.bias", data, kv_dim)? }
 
         let attn_post_norm = opt_gguf_vec(g, "$p.post_attention_norm.weight", data, h)?
         let ffn_norm = g.read_f32("$p.ffn_norm.weight", data)?
         let ffn_post_norm = opt_gguf_vec(g, "$p.post_ffw_norm.weight", data, h)?
+
+        let layer_rf: Option<Vec<f32>> = if !config.layer_uses_swa(l) {
+            match g.get_tensor("$p.rope_freqs.weight") {
+                .Some(rf) => .Some(decode_tensor_f32(data, rf.offset, rf.dtype, rf.num_elems())?),
+                .None => global_rope_freqs.clone(),
+            }
+        } else {
+            .None
+        }
+        let out_scale: f32 = match opt_gguf_vec(g, "$p.layer_output_scale.weight", data, 1u64)? {
+            .Some(v) => v[0],
+            .None => 1.0f32,
+        }
+        let ple_inp_gate: Option<WeightRef> = if ple_d > 0u64 {
+            match g.get_tensor("$p.inp_gate.weight") {
+                .Some(t) => .Some(meta_to_ref(t, ple_d, h)?),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let ple_proj: Option<WeightRef> = if ple_d > 0u64 {
+            match g.get_tensor("$p.proj.weight") {
+                .Some(t) => .Some(meta_to_ref(t, h, ple_d)?),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let ple_post_norm: Option<Vec<f32>> = if ple_d > 0u64 {
+            opt_gguf_vec(g, "$p.post_norm.weight", data, h)?
+        } else {
+            .None
+        }
 
         // MoE vs dense FFN
         let moe_router_opt = g.get_tensor("$p.ffn_gate_inp.weight")
@@ -723,6 +954,13 @@ pub fn Model.from_gguf_with_config(
                 moe_shared_up,
                 moe_shared_down,
                 moe_shared_gate_inp,
+                kv_source_layer,
+                v_shared_with_k,
+                rope_freqs: layer_rf,
+                out_scale,
+                ple_inp_gate,
+                ple_proj,
+                ple_post_norm,
             })
         } else {
             // Separate `ffn_gate` + `ffn_up` or fused Phi-3 `ffn_up` (`[gate | up]`)
@@ -757,6 +995,13 @@ pub fn Model.from_gguf_with_config(
                 k_norm,
                 attn_post_norm,
                 ffn_post_norm,
+                kv_source_layer,
+                v_shared_with_k,
+                rope_freqs: layer_rf,
+                out_scale,
+                ple_inp_gate,
+                ple_proj,
+                ple_post_norm,
             })
         }
         l += 1u64
@@ -767,7 +1012,16 @@ pub fn Model.from_gguf_with_config(
         .Some(t) => meta_to_ref(t, config.vocab_size, h)?,
         .None => tok_embeddings,
     }
-    Model { config: config.clone(), tok_embeddings, layers, final_norm, lm_head }
+    Model {
+        config: config.clone(),
+        tok_embeddings,
+        layers,
+        final_norm,
+        lm_head,
+        ple_tok_embd,
+        ple_model_proj,
+        ple_proj_norm,
+    }
 }
 
 priv fn select_topk_experts(probs: [f32], k: u64, norm_topk: bool) -> Vec<(u64, f32)> {
@@ -815,8 +1069,8 @@ priv fn run_attention(
     mut kv: KvCache,
     mut sc: Scratch,
 ) {
-    let kv_dim = cfg.kv_dim()
-    let head_dim = cfg.head_dim()
+    let kv_stride = kv.kv_dim
+    let head_dim = cfg.layer_head_dim(layer_idx)
     let kv_mul = cfg.n_heads / cfg.n_kv_heads
     let uses_swa = cfg.layer_uses_swa(layer_idx)
     let t_start: u64 = if uses_swa && pos + 1u64 > cfg.sliding_window {
@@ -837,7 +1091,7 @@ priv fn run_attention(
 
         let t = t_start
         while t <= pos {
-            let k_off = layer_kv_off + t * kv_dim + kvh_off
+            let k_off = layer_kv_off + t * kv_stride + kvh_off
             let score = dot_f32(sc.q.view_of()[q_off..q_off + head_dim], kv.k.view_of()[k_off..k_off + head_dim]) * scale
             let final_score = if has_softcap {
                 cfg.attn_logit_softcap * std.f32.tanh(score * inv_cap)
@@ -858,15 +1112,143 @@ priv fn run_attention(
         let tv = t_start
         while tv <= pos {
             let a = sc.att[att_off + (tv - t_start)]
-            let v_off = layer_kv_off + tv * kv_dim + kvh_off
-            let dv: u64 = 0u64
-            while dv < head_dim {
-                sc.attn_out[q_off + dv] += a * kv.v[v_off + dv]
-                dv += 1u64
-            }
+            let v_off = layer_kv_off + tv * kv_stride + kvh_off
+            axpy_offset(mut sc.attn_out, q_off, kv.v.view_of(), v_off, head_dim, a)
             tv += 1u64
         }
         hd += 1u64
+    }
+}
+
+priv fn compute_ple_inputs_seq(
+    m: Model,
+    weights: [u8],
+    token_id: u64,
+    mut sc: Scratch,
+) fails { Error } {
+    if m.ple_tok_embd is .Some(pte) && m.ple_model_proj is .Some(pmp) && m.ple_proj_norm is .Some(ppn) {
+        let cfg = m.config
+        let ple_d = cfg.per_layer_embed_dim
+        let h_dim = cfg.hidden_dim
+        let total_ple = cfg.n_layers * ple_d
+        load_row_f32(mut sc.ple_tok.view_of_mut(), weights, pte.offset, pte.dtype, token_id, total_ple)?
+        scale_inplace(mut sc.ple_tok.view_of_mut(), std.f32.sqrt(ple_d.to_f32()) / std.f32.sqrt(2.0f32))
+
+        matvec_weight(mut sc.ple_all.view_of_mut(), weights, pmp.offset, pmp.dtype, total_ple, h_dim, sc.x.view_of())?
+        let proj_eps = cfg.rms_norm_eps * h_dim.to_f32()
+        let inv_sqrt2 = 1.0f32 / std.f32.sqrt(2.0f32)
+        let li: u64 = 0u64
+        while li < cfg.n_layers {
+            let base = li * ple_d
+            let sl: [f32] = sc.ple_all.view_of()[base..base + ple_d]
+            let ss = dot_f32(sl, sl)
+            let inv_rms = 1.0f32 / std.f32.sqrt(ss / ple_d.to_f32() + proj_eps)
+            let di: u64 = 0u64
+            while di < ple_d {
+                sc.ple_all[base + di] = sc.ple_tok[base + di] + sc.ple_all[base + di] * inv_rms * ppn[di] * inv_sqrt2
+                di += 1u64
+            }
+            li += 1u64
+        }
+    }
+}
+
+priv fn compute_ple_inputs_par(
+    m: Model,
+    weights: [u8],
+    token_id: u64,
+    mut sc: Scratch,
+) needs { std.tasks.Tasks } fails { Error } {
+    if m.ple_tok_embd is .Some(pte) && m.ple_model_proj is .Some(pmp) && m.ple_proj_norm is .Some(ppn) {
+        let cfg = m.config
+        let ple_d = cfg.per_layer_embed_dim
+        let h_dim = cfg.hidden_dim
+        let total_ple = cfg.n_layers * ple_d
+        load_row_f32(mut sc.ple_tok.view_of_mut(), weights, pte.offset, pte.dtype, token_id, total_ple)?
+        scale_inplace(mut sc.ple_tok.view_of_mut(), std.f32.sqrt(ple_d.to_f32()) / std.f32.sqrt(2.0f32))
+
+        matvec_weight_par(mut sc.ple_all.view_of_mut(), weights, pmp.offset, pmp.dtype, total_ple, h_dim, sc.x.view_of())?
+        let proj_eps = cfg.rms_norm_eps * h_dim.to_f32()
+        let inv_sqrt2 = 1.0f32 / std.f32.sqrt(2.0f32)
+        let li: u64 = 0u64
+        while li < cfg.n_layers {
+            let base = li * ple_d
+            let sl: [f32] = sc.ple_all.view_of()[base..base + ple_d]
+            let ss = dot_f32(sl, sl)
+            let inv_rms = 1.0f32 / std.f32.sqrt(ss / ple_d.to_f32() + proj_eps)
+            let di: u64 = 0u64
+            while di < ple_d {
+                sc.ple_all[base + di] = sc.ple_tok[base + di] + sc.ple_all[base + di] * inv_rms * ppn[di] * inv_sqrt2
+                di += 1u64
+            }
+            li += 1u64
+        }
+    }
+}
+
+priv fn apply_ple_layer_par(
+    cfg: ModelConfig,
+    lw: LayerWeights,
+    layer_idx: u64,
+    weights: [u8],
+    mut sc: Scratch,
+) needs { std.tasks.Tasks } fails { Error } {
+    if lw.ple_inp_gate is .Some(ig) && lw.ple_proj is .Some(pj) && lw.ple_post_norm is .Some(pn) {
+        let ple_d = cfg.per_layer_embed_dim
+        let h_dim = cfg.hidden_dim
+        let base = layer_idx * ple_d
+        if sdot_cols_ok(h_dim, ig.dtype) {
+            quantize_x_q8_0(sc.x.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8_par(mut sc.ple_gate, weights, ig.offset, ig.dtype, ple_d, h_dim, sc.x.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+        } else {
+            matvec_weight_par(mut sc.ple_gate.view_of_mut(), weights, ig.offset, ig.dtype, ple_d, h_dim, sc.x.view_of())?
+        }
+        let di: u64 = 0u64
+        while di < ple_d {
+            sc.ple_gate[di] = gelu_tanh(sc.ple_gate[di]) * sc.ple_all[base + di]
+            di += 1u64
+        }
+        if sdot_cols_ok(ple_d, pj.dtype) {
+            quantize_x_q8_0(sc.ple_gate.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8_par(mut sc.ple_tmp, weights, pj.offset, pj.dtype, h_dim, ple_d, sc.ple_gate.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+        } else {
+            matvec_weight_par(mut sc.ple_tmp.view_of_mut(), weights, pj.offset, pj.dtype, h_dim, ple_d, sc.ple_gate.view_of())?
+        }
+        rmsnorm_offset(mut sc.xb.view_of_mut(), sc.ple_tmp.view_of(), pn.view_of(), cfg.rms_norm_eps, cfg.norm_weight_offset)
+        add_inplace(mut sc.x.view_of_mut(), sc.xb.view_of())
+    }
+}
+
+priv fn apply_ple_layer(
+    cfg: ModelConfig,
+    lw: LayerWeights,
+    layer_idx: u64,
+    weights: [u8],
+    mut sc: Scratch,
+) fails { Error } {
+    if lw.ple_inp_gate is .Some(ig) && lw.ple_proj is .Some(pj) && lw.ple_post_norm is .Some(pn) {
+        let ple_d = cfg.per_layer_embed_dim
+        let h_dim = cfg.hidden_dim
+        let base = layer_idx * ple_d
+        if sdot_cols_ok(h_dim, ig.dtype) {
+            quantize_x_q8_0(sc.x.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8(mut sc.ple_gate, weights, ig.offset, ig.dtype, ple_d, h_dim, sc.x.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+        } else {
+            matvec_weight(mut sc.ple_gate.view_of_mut(), weights, ig.offset, ig.dtype, ple_d, h_dim, sc.x.view_of())?
+        }
+        let di: u64 = 0u64
+        while di < ple_d {
+            sc.ple_gate[di] = gelu_tanh(sc.ple_gate[di]) * sc.ple_all[base + di]
+            di += 1u64
+        }
+        if sdot_cols_ok(ple_d, pj.dtype) {
+            quantize_x_q8_0(sc.ple_gate.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8(mut sc.ple_tmp, weights, pj.offset, pj.dtype, h_dim, ple_d, sc.ple_gate.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+        } else {
+            matvec_weight(mut sc.ple_tmp.view_of_mut(), weights, pj.offset, pj.dtype, h_dim, ple_d, sc.ple_gate.view_of())?
+        }
+        rmsnorm_offset(mut sc.xb.view_of_mut(), sc.ple_tmp.view_of(), pn.view_of(), cfg.rms_norm_eps, cfg.norm_weight_offset)
+        add_inplace(mut sc.x.view_of_mut(), sc.xb.view_of())
     }
 }
 
@@ -1007,84 +1389,120 @@ pub fn Model.forward_token(
         fail Error.out_of_bounds("pos $pos >= max_seq_len ${cfg.max_seq_len}")
     }
     let h_dim = cfg.hidden_dim
-    let q_dim = cfg.q_dim()
-    let kv_dim = cfg.kv_dim()
-    let head_dim = cfg.head_dim()
-    let rope_dim = cfg.effective_rope_dim()
-    let scale = if cfg.attn_scale_override > 0.0f32 {
-        cfg.attn_scale_override
-    } else {
-        1.0f32 / std.f32.sqrt(head_dim.to_f32())
-    }
+    let kv_stride = kv.kv_dim
     let norm_off = cfg.norm_weight_offset
 
-    // 1. Embedding lookup (+ optional Gemma scale)
+    // 1. Embedding lookup (+ optional Gemma scale & PLE inputs)
     load_row_f32(mut sc.x.view_of_mut(), weights, m.tok_embeddings.offset, m.tok_embeddings.dtype, token_id, h_dim)?
     if cfg.embed_scale != 1.0f32 {
         scale_inplace(mut sc.x.view_of_mut(), cfg.embed_scale)
+    }
+    if cfg.per_layer_embed_dim > 0u64 {
+        compute_ple_inputs_seq(m, weights, token_id, mut sc)?
     }
 
     // 2. Transformer layers
     let l: u64 = 0u64
     while l < cfg.n_layers {
         let lw = m.layers[l]
-        let layer_kv_off = l * cfg.max_seq_len * kv_dim
+        let head_dim = cfg.layer_head_dim(l)
+        let q_dim = cfg.layer_q_dim(l)
+        let kv_dim = cfg.layer_kv_dim(l)
+        let rope_dim = cfg.layer_rope_dim(l)
+        let scale = if cfg.attn_scale_override > 0.0f32 {
+            cfg.attn_scale_override
+        } else {
+            1.0f32 / std.f32.sqrt(head_dim.to_f32())
+        }
+        let kv_src = match lw.kv_source_layer { .Some(s) => s, .None => l }
+        let is_shared_kv = lw.kv_source_layer is .Some(_)
+        let layer_kv_off = kv_src * cfg.max_seq_len * kv_stride
 
         rmsnorm_offset(mut sc.xb.view_of_mut(), sc.x.view_of(), lw.attn_norm.view_of(), cfg.rms_norm_eps, norm_off)
 
-        let qkv_sdot = sdot_cols_ok(h_dim, lw.wq.dtype) || sdot_cols_ok(h_dim, lw.wk.dtype) || sdot_cols_ok(h_dim, lw.wv.dtype)
+        let qkv_sdot = sdot_cols_ok(h_dim, lw.wq.dtype)
+            || (!is_shared_kv && (sdot_cols_ok(h_dim, lw.wk.dtype) || sdot_cols_ok(h_dim, lw.wv.dtype)))
         if qkv_sdot {
             quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
             matvec_weight_q8(mut sc.q, weights, lw.wq.offset, lw.wq.dtype, q_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
-            matvec_weight_q8(mut sc.k, weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
-            matvec_weight_q8(mut sc.v, weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+            if !is_shared_kv {
+                matvec_weight_q8(mut sc.k, weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+                if lw.v_shared_with_k {
+                    let ki: u64 = 0u64
+                    while ki < kv_dim { sc.v[ki] = sc.k[ki]; ki += 1u64 }
+                } else {
+                    matvec_weight_q8(mut sc.v, weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+                }
+            }
         } else {
             matvec_weight(mut sc.q.view_of_mut(), weights, lw.wq.offset, lw.wq.dtype, q_dim, h_dim, sc.xb.view_of())?
-            matvec_weight(mut sc.k.view_of_mut(), weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of())?
-            matvec_weight(mut sc.v.view_of_mut(), weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of())?
+            if !is_shared_kv {
+                matvec_weight(mut sc.k.view_of_mut(), weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of())?
+                if lw.v_shared_with_k {
+                    let ki: u64 = 0u64
+                    while ki < kv_dim { sc.v[ki] = sc.k[ki]; ki += 1u64 }
+                } else {
+                    matvec_weight(mut sc.v.view_of_mut(), weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of())?
+                }
+            }
         }
         if lw.bq is .Some(bq) { add_inplace(mut sc.q.view_of_mut(), bq.view_of()) }
-        if lw.bk is .Some(bk) { add_inplace(mut sc.k.view_of_mut(), bk.view_of()) }
-        if lw.bv is .Some(bv) { add_inplace(mut sc.v.view_of_mut(), bv.view_of()) }
+        if !is_shared_kv {
+            if lw.bk is .Some(bk) { add_inplace(mut sc.k.view_of_mut(), bk.view_of()) }
+            if lw.bv is .Some(bv) { add_inplace(mut sc.v.view_of_mut(), bv.view_of()) }
+        }
 
-        // Optional QK-norm (Qwen3, Gemma3, OLMo2)
+        // Optional QK-norm (Qwen3, Gemma3/4, OLMo2) + Gemma 4 weightless V-norm
         if lw.q_norm is .Some(qn) {
             rmsnorm_heads(mut sc.q.view_of_mut(), qn.view_of(), cfg.n_heads, head_dim, cfg.rms_norm_eps, norm_off)
         }
-        if lw.k_norm is .Some(kn) {
-            rmsnorm_heads(mut sc.k.view_of_mut(), kn.view_of(), cfg.n_kv_heads, head_dim, cfg.rms_norm_eps, norm_off)
+        if !is_shared_kv {
+            if lw.k_norm is .Some(kn) {
+                rmsnorm_heads(mut sc.k.view_of_mut(), kn.view_of(), cfg.n_kv_heads, head_dim, cfg.rms_norm_eps, norm_off)
+            }
+            if cfg.v_rms_norm {
+                rmsnorm_heads_noweight(mut sc.v.view_of_mut(), cfg.n_kv_heads, head_dim, cfg.rms_norm_eps)
+            }
         }
 
-        // Full or partial RoPE
-        apply_rope_partial(
-            mut sc.q.view_of_mut(),
-            mut sc.k.view_of_mut(),
-            pos,
-            head_dim,
-            rope_dim,
-            cfg.n_heads,
-            cfg.n_kv_heads,
-            cfg.layer_rope_theta(l),
-            cfg.neox_rope,
-        )
+        // Full, partial, or proportional RoPE (skipped on Llama 4 NoPE layers)
+        if cfg.layer_uses_rope(l) {
+            let rf_opt: Option<[f32]> = match lw.rope_freqs {
+                .Some(rf) => .Some(rf.view_of()),
+                .None => .None,
+            }
+            apply_rope_partial_freqs(
+                mut sc.q.view_of_mut(),
+                mut sc.k.view_of_mut(),
+                pos,
+                head_dim,
+                rope_dim,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.layer_rope_theta(l),
+                rf_opt,
+                RopeOptions { neox_style: cfg.neox_rope, apply_k: !is_shared_kv },
+            )
+        }
 
-        // Store K, V in flat KV cache
-        let cache_pos_off = layer_kv_off + pos * kv_dim
-        let ci: u64 = 0u64
-        while ci < kv_dim {
-            kv.k[cache_pos_off + ci] = sc.k[ci]
-            kv.v[cache_pos_off + ci] = sc.v[ci]
-            ci += 1u64
+        if !is_shared_kv {
+            let cache_pos_off = layer_kv_off + pos * kv_stride
+            let ci: u64 = 0u64
+            while ci < kv_dim {
+                kv.k[cache_pos_off + ci] = sc.k[ci]
+                kv.v[cache_pos_off + ci] = sc.v[ci]
+                ci += 1u64
+            }
         }
 
         run_attention(cfg, l, layer_kv_off, pos, scale, mut kv, mut sc)
 
         // Output projection (+ optional post-attention RMSNorm + residual_scale)
         if sdot_cols_ok(q_dim, lw.wo.dtype) {
-            quantize_x_q8_0(sc.attn_out.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
-            matvec_weight_q8(mut sc.xb2, weights, lw.wo.offset, lw.wo.dtype, h_dim, q_dim, sc.attn_out.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+            quantize_x_q8_0(sc.attn_out.view_of()[0..q_dim], mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8(mut sc.xb2, weights, lw.wo.offset, lw.wo.dtype, h_dim, q_dim, sc.attn_out.view_of()[0..q_dim], sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
         } else {
-            matvec_weight(mut sc.xb2.view_of_mut(), weights, lw.wo.offset, lw.wo.dtype, h_dim, q_dim, sc.attn_out.view_of())?
+            matvec_weight(mut sc.xb2.view_of_mut(), weights, lw.wo.offset, lw.wo.dtype, h_dim, q_dim, sc.attn_out.view_of()[0..q_dim])?
         }
         if lw.attn_post_norm is .Some(pn) {
             rmsnorm_offset(mut sc.xb.view_of_mut(), sc.xb2.view_of(), pn.view_of(), cfg.rms_norm_eps, norm_off)
@@ -1098,7 +1516,7 @@ pub fn Model.forward_token(
         if lw.moe_router is .Some(_) {
             run_moe_seq(cfg, lw, weights, mut sc)?
         } else {
-            let inter = cfg.intermediate_dim
+            let inter = cfg.layer_inter_dim(l)
             if sdot_cols_ok(h_dim, lw.w_gate.dtype) || sdot_cols_ok(h_dim, lw.w_up.dtype) {
                 quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
                 matvec_weight_q8(mut sc.hb, weights, lw.w_gate.offset, lw.w_gate.dtype, inter, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
@@ -1107,12 +1525,12 @@ pub fn Model.forward_token(
                 matvec_weight(mut sc.hb.view_of_mut(), weights, lw.w_gate.offset, lw.w_gate.dtype, inter, h_dim, sc.xb.view_of())?
                 matvec_weight(mut sc.hb2.view_of_mut(), weights, lw.w_up.offset, lw.w_up.dtype, inter, h_dim, sc.xb.view_of())?
             }
-            glu_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of(), cfg.activation)
+            glu_range_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of(), inter, cfg.activation)
             if sdot_cols_ok(inter, lw.w_down.dtype) {
-                quantize_x_q8_0(sc.hb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
-                matvec_weight_q8(mut sc.xb2, weights, lw.w_down.offset, lw.w_down.dtype, h_dim, inter, sc.hb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+                quantize_x_q8_0(sc.hb.view_of()[0..inter], mut sc.xq, mut sc.xd, mut sc.xsum)
+                matvec_weight_q8(mut sc.xb2, weights, lw.w_down.offset, lw.w_down.dtype, h_dim, inter, sc.hb.view_of()[0..inter], sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
             } else {
-                matvec_weight(mut sc.xb2.view_of_mut(), weights, lw.w_down.offset, lw.w_down.dtype, h_dim, inter, sc.hb.view_of())?
+                matvec_weight(mut sc.xb2.view_of_mut(), weights, lw.w_down.offset, lw.w_down.dtype, h_dim, inter, sc.hb.view_of()[0..inter])?
             }
         }
         if lw.ffn_post_norm is .Some(fn_post) {
@@ -1120,6 +1538,13 @@ pub fn Model.forward_token(
             add_scaled_inplace(mut sc.x.view_of_mut(), sc.xb.view_of(), cfg.residual_scale)
         } else {
             add_scaled_inplace(mut sc.x.view_of_mut(), sc.xb2.view_of(), cfg.residual_scale)
+        }
+
+        if cfg.per_layer_embed_dim > 0u64 {
+            apply_ple_layer(cfg, lw, l, weights, mut sc)?
+        }
+        if lw.out_scale != 1.0f32 {
+            scale_inplace(mut sc.x.view_of_mut(), lw.out_scale)
         }
 
         l += 1u64
@@ -1161,54 +1586,36 @@ pub fn Model.forward_token_par(
         fail Error.out_of_bounds("pos $pos >= max_seq_len ${cfg.max_seq_len}")
     }
     let h_dim = cfg.hidden_dim
-    let q_dim = cfg.q_dim()
-    let kv_dim = cfg.kv_dim()
-    let head_dim = cfg.head_dim()
-    let rope_dim = cfg.effective_rope_dim()
-    let scale = if cfg.attn_scale_override > 0.0f32 {
-        cfg.attn_scale_override
-    } else {
-        1.0f32 / std.f32.sqrt(head_dim.to_f32())
-    }
+    let kv_stride = kv.kv_dim
     let norm_off = cfg.norm_weight_offset
-
-    // Precompute RoPE sin/cos tables (global + optional SWA for Gemma3) once per token.
-    let half = rope_dim / 2u64
-    let pos_f = pos.to_f32()
-    let sin_buf: Vec<f32> = Vec.with_capacity(half)
-    let cos_buf: Vec<f32> = Vec.with_capacity(half)
-    let sin_swa: Vec<f32> = Vec.with_capacity(half)
-    let cos_swa: Vec<f32> = Vec.with_capacity(half)
-    let has_swa_theta = cfg.rope_theta_swa > 0.0f32
-    let rj: u64 = 0u64
-    while rj < half {
-        let exponent = (2u64 * rj).to_f32() / rope_dim.to_f32()
-        let freq = 1.0f32 / std.f32.pow(cfg.rope_theta, exponent)
-        let sc_pair = std.f32.sin_cos(pos_f * freq)
-        sin_buf.push(sc_pair.0)
-        cos_buf.push(sc_pair.1)
-        if has_swa_theta {
-            let freq_s = 1.0f32 / std.f32.pow(cfg.rope_theta_swa, exponent)
-            let sc_s = std.f32.sin_cos(pos_f * freq_s)
-            sin_swa.push(sc_s.0)
-            cos_swa.push(sc_s.1)
-        }
-        rj += 1u64
-    }
 
     load_row_f32(mut sc.x.view_of_mut(), weights, m.tok_embeddings.offset, m.tok_embeddings.dtype, token_id, h_dim)?
     if cfg.embed_scale != 1.0f32 {
         scale_inplace(mut sc.x.view_of_mut(), cfg.embed_scale)
     }
+    if cfg.per_layer_embed_dim > 0u64 {
+        compute_ple_inputs_par(m, weights, token_id, mut sc)?
+    }
 
     let l: u64 = 0u64
     while l < cfg.n_layers {
         let lw = m.layers[l]
-        let layer_kv_off = l * cfg.max_seq_len * kv_dim
+        let head_dim = cfg.layer_head_dim(l)
+        let q_dim = cfg.layer_q_dim(l)
+        let kv_dim = cfg.layer_kv_dim(l)
+        let rope_dim = cfg.layer_rope_dim(l)
+        let scale = if cfg.attn_scale_override > 0.0f32 {
+            cfg.attn_scale_override
+        } else {
+            1.0f32 / std.f32.sqrt(head_dim.to_f32())
+        }
+        let kv_src = match lw.kv_source_layer { .Some(s) => s, .None => l }
+        let is_shared_kv = lw.kv_source_layer is .Some(_)
+        let layer_kv_off = kv_src * cfg.max_seq_len * kv_stride
 
         rmsnorm_offset(mut sc.xb.view_of_mut(), sc.x.view_of(), lw.attn_norm.view_of(), cfg.rms_norm_eps, norm_off)
 
-        if lw.wq.dtype == lw.wk.dtype && lw.wk.dtype == lw.wv.dtype && sdot_cols_ok(h_dim, lw.wq.dtype) {
+        if !is_shared_kv && !lw.v_shared_with_k && lw.wq.dtype == lw.wk.dtype && lw.wk.dtype == lw.wv.dtype && sdot_cols_ok(h_dim, lw.wq.dtype) {
             quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
             matvec_qkv_q8_par(
                 mut sc.qkv,
@@ -1232,71 +1639,84 @@ pub fn Model.forward_token_par(
                 sc.v[ki] = sc.qkv[q_dim + kv_dim + ki]
                 ki += 1u64
             }
-        } else if sdot_cols_ok(h_dim, lw.wq.dtype) || sdot_cols_ok(h_dim, lw.wk.dtype) || sdot_cols_ok(h_dim, lw.wv.dtype) {
+        } else if sdot_cols_ok(h_dim, lw.wq.dtype) || (!is_shared_kv && (sdot_cols_ok(h_dim, lw.wk.dtype) || sdot_cols_ok(h_dim, lw.wv.dtype))) {
             quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
             matvec_weight_q8_par(mut sc.q, weights, lw.wq.offset, lw.wq.dtype, q_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
-            matvec_weight_q8_par(mut sc.k, weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
-            matvec_weight_q8_par(mut sc.v, weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+            if !is_shared_kv {
+                matvec_weight_q8_par(mut sc.k, weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+                if lw.v_shared_with_k {
+                    let ki: u64 = 0u64
+                    while ki < kv_dim { sc.v[ki] = sc.k[ki]; ki += 1u64 }
+                } else {
+                    matvec_weight_q8_par(mut sc.v, weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+                }
+            }
         } else {
             matvec_weight_par(mut sc.q.view_of_mut(), weights, lw.wq.offset, lw.wq.dtype, q_dim, h_dim, sc.xb.view_of())?
-            matvec_weight_par(mut sc.k.view_of_mut(), weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of())?
-            matvec_weight_par(mut sc.v.view_of_mut(), weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of())?
+            if !is_shared_kv {
+                matvec_weight_par(mut sc.k.view_of_mut(), weights, lw.wk.offset, lw.wk.dtype, kv_dim, h_dim, sc.xb.view_of())?
+                if lw.v_shared_with_k {
+                    let ki: u64 = 0u64
+                    while ki < kv_dim { sc.v[ki] = sc.k[ki]; ki += 1u64 }
+                } else {
+                    matvec_weight_par(mut sc.v.view_of_mut(), weights, lw.wv.offset, lw.wv.dtype, kv_dim, h_dim, sc.xb.view_of())?
+                }
+            }
         }
         if lw.bq is .Some(bq) { add_inplace(mut sc.q.view_of_mut(), bq.view_of()) }
-        if lw.bk is .Some(bk) { add_inplace(mut sc.k.view_of_mut(), bk.view_of()) }
-        if lw.bv is .Some(bv) { add_inplace(mut sc.v.view_of_mut(), bv.view_of()) }
+        if !is_shared_kv {
+            if lw.bk is .Some(bk) { add_inplace(mut sc.k.view_of_mut(), bk.view_of()) }
+            if lw.bv is .Some(bv) { add_inplace(mut sc.v.view_of_mut(), bv.view_of()) }
+        }
 
         if lw.q_norm is .Some(qn) {
             rmsnorm_heads(mut sc.q.view_of_mut(), qn.view_of(), cfg.n_heads, head_dim, cfg.rms_norm_eps, norm_off)
         }
-        if lw.k_norm is .Some(kn) {
-            rmsnorm_heads(mut sc.k.view_of_mut(), kn.view_of(), cfg.n_kv_heads, head_dim, cfg.rms_norm_eps, norm_off)
+        if !is_shared_kv {
+            if lw.k_norm is .Some(kn) {
+                rmsnorm_heads(mut sc.k.view_of_mut(), kn.view_of(), cfg.n_kv_heads, head_dim, cfg.rms_norm_eps, norm_off)
+            }
+            if cfg.v_rms_norm {
+                rmsnorm_heads_noweight(mut sc.v.view_of_mut(), cfg.n_kv_heads, head_dim, cfg.rms_norm_eps)
+            }
         }
 
-        // Apply precomputed full or partial RoPE
-        let use_swa_rope = has_swa_theta && cfg.layer_uses_swa(l)
-        let j: u64 = 0u64
-        while j < half {
-            let sin_v = if use_swa_rope { sin_swa[j] } else { sin_buf[j] }
-            let cos_v = if use_swa_rope { cos_swa[j] } else { cos_buf[j] }
-            let i0 = if cfg.neox_rope { j } else { j * 2u64 }
-            let i1 = if cfg.neox_rope { j + half } else { j * 2u64 + 1u64 }
-            let h: u64 = 0u64
-            while h < cfg.n_heads {
-                let base = h * head_dim
-                let v0 = sc.q[base + i0]
-                let v1 = sc.q[base + i1]
-                sc.q[base + i0] = v0 * cos_v - v1 * sin_v
-                sc.q[base + i1] = v0 * sin_v + v1 * cos_v
-                h += 1u64
+        if cfg.layer_uses_rope(l) {
+            let rf_opt: Option<[f32]> = match lw.rope_freqs {
+                .Some(rf) => .Some(rf.view_of()),
+                .None => .None,
             }
-            let kh: u64 = 0u64
-            while kh < cfg.n_kv_heads {
-                let base = kh * head_dim
-                let v0 = sc.k[base + i0]
-                let v1 = sc.k[base + i1]
-                sc.k[base + i0] = v0 * cos_v - v1 * sin_v
-                sc.k[base + i1] = v0 * sin_v + v1 * cos_v
-                kh += 1u64
-            }
-            j += 1u64
+            apply_rope_partial_freqs(
+                mut sc.q.view_of_mut(),
+                mut sc.k.view_of_mut(),
+                pos,
+                head_dim,
+                rope_dim,
+                cfg.n_heads,
+                cfg.n_kv_heads,
+                cfg.layer_rope_theta(l),
+                rf_opt,
+                RopeOptions { neox_style: cfg.neox_rope, apply_k: !is_shared_kv },
+            )
         }
 
-        let cache_pos_off = layer_kv_off + pos * kv_dim
-        let ci: u64 = 0u64
-        while ci < kv_dim {
-            kv.k[cache_pos_off + ci] = sc.k[ci]
-            kv.v[cache_pos_off + ci] = sc.v[ci]
-            ci += 1u64
+        if !is_shared_kv {
+            let cache_pos_off = layer_kv_off + pos * kv_stride
+            let ci: u64 = 0u64
+            while ci < kv_dim {
+                kv.k[cache_pos_off + ci] = sc.k[ci]
+                kv.v[cache_pos_off + ci] = sc.v[ci]
+                ci += 1u64
+            }
         }
 
         run_attention(cfg, l, layer_kv_off, pos, scale, mut kv, mut sc)
 
         if sdot_cols_ok(q_dim, lw.wo.dtype) {
-            quantize_x_q8_0(sc.attn_out.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
-            matvec_weight_q8_par(mut sc.xb2, weights, lw.wo.offset, lw.wo.dtype, h_dim, q_dim, sc.attn_out.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+            quantize_x_q8_0(sc.attn_out.view_of()[0..q_dim], mut sc.xq, mut sc.xd, mut sc.xsum)
+            matvec_weight_q8_par(mut sc.xb2, weights, lw.wo.offset, lw.wo.dtype, h_dim, q_dim, sc.attn_out.view_of()[0..q_dim], sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
         } else {
-            matvec_weight_par(mut sc.xb2.view_of_mut(), weights, lw.wo.offset, lw.wo.dtype, h_dim, q_dim, sc.attn_out.view_of())?
+            matvec_weight_par(mut sc.xb2.view_of_mut(), weights, lw.wo.offset, lw.wo.dtype, h_dim, q_dim, sc.attn_out.view_of()[0..q_dim])?
         }
         if lw.attn_post_norm is .Some(pn) {
             rmsnorm_offset(mut sc.xb.view_of_mut(), sc.xb2.view_of(), pn.view_of(), cfg.rms_norm_eps, norm_off)
@@ -1309,8 +1729,8 @@ pub fn Model.forward_token_par(
         if lw.moe_router is .Some(_) {
             run_moe_par(cfg, lw, weights, mut sc)?
         } else {
-            let inter = cfg.intermediate_dim
-            if lw.w_gate.dtype == lw.w_up.dtype && sdot_cols_ok(h_dim, lw.w_gate.dtype) && sc.hb.len() == inter {
+            let inter = cfg.layer_inter_dim(l)
+            if lw.w_gate.dtype == lw.w_up.dtype && sdot_cols_ok(h_dim, lw.w_gate.dtype) {
                 quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
                 matvec_glu_q8_par(
                     mut sc.hb,
@@ -1330,17 +1750,17 @@ pub fn Model.forward_token_par(
                 quantize_x_q8_0(sc.xb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
                 matvec_weight_q8_par(mut sc.hb, weights, lw.w_gate.offset, lw.w_gate.dtype, inter, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
                 matvec_weight_q8_par(mut sc.hb2, weights, lw.w_up.offset, lw.w_up.dtype, inter, h_dim, sc.xb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
-                glu_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of(), cfg.activation)
+                glu_range_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of(), inter, cfg.activation)
             } else {
                 matvec_weight_par(mut sc.hb.view_of_mut(), weights, lw.w_gate.offset, lw.w_gate.dtype, inter, h_dim, sc.xb.view_of())?
                 matvec_weight_par(mut sc.hb2.view_of_mut(), weights, lw.w_up.offset, lw.w_up.dtype, inter, h_dim, sc.xb.view_of())?
-                glu_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of(), cfg.activation)
+                glu_range_inplace(mut sc.hb.view_of_mut(), sc.hb2.view_of(), inter, cfg.activation)
             }
             if sdot_cols_ok(inter, lw.w_down.dtype) {
-                quantize_x_q8_0(sc.hb.view_of(), mut sc.xq, mut sc.xd, mut sc.xsum)
-                matvec_weight_q8_par(mut sc.xb2, weights, lw.w_down.offset, lw.w_down.dtype, h_dim, inter, sc.hb.view_of(), sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
+                quantize_x_q8_0(sc.hb.view_of()[0..inter], mut sc.xq, mut sc.xd, mut sc.xsum)
+                matvec_weight_q8_par(mut sc.xb2, weights, lw.w_down.offset, lw.w_down.dtype, h_dim, inter, sc.hb.view_of()[0..inter], sc.xq.view_of(), sc.xd.view_of(), sc.xsum.view_of())?
             } else {
-                matvec_weight_par(mut sc.xb2.view_of_mut(), weights, lw.w_down.offset, lw.w_down.dtype, h_dim, inter, sc.hb.view_of())?
+                matvec_weight_par(mut sc.xb2.view_of_mut(), weights, lw.w_down.offset, lw.w_down.dtype, h_dim, inter, sc.hb.view_of()[0..inter])?
             }
         }
         if lw.ffn_post_norm is .Some(fn_post) {
@@ -1348,6 +1768,13 @@ pub fn Model.forward_token_par(
             add_scaled_inplace(mut sc.x.view_of_mut(), sc.xb.view_of(), cfg.residual_scale)
         } else {
             add_scaled_inplace(mut sc.x.view_of_mut(), sc.xb2.view_of(), cfg.residual_scale)
+        }
+
+        if cfg.per_layer_embed_dim > 0u64 {
+            apply_ple_layer_par(cfg, lw, l, weights, mut sc)?
+        }
+        if lw.out_scale != 1.0f32 {
+            scale_inplace(mut sc.x.view_of_mut(), lw.out_scale)
         }
 
         l += 1u64

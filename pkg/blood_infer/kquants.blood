@@ -1,6 +1,7 @@
-/// Pure-Blood GGML K-quant (`Q4_K` and `Q6_K`) dequantizers and fused dot products (`caps: []`).
+/// Pure-Blood GGML `Q5_0`, `Q4_K`, and `Q6_K` dequantizers, fused scalar dots, and
+/// 4-row tiled hardware `std.simd.i8x16.sdot` kernels (`caps: []`).
 ///
-/// Unlocks the vast majority of Hugging Face GGUF checkpoints (`Q4_K_M`, `Q4_K_S`, `Q6_K`),
+/// Unlocks standard Hugging Face `Q4_K_M`, `Q4_K_S`, `Q5_0`, and `Q6_K` GGUF checkpoints,
 /// matching `llama.cpp` block layouts bit-for-bit.
 namespace blood_infer;
 
@@ -8,6 +9,22 @@ pub const QK_K: u64 = 256u64
 pub const Q5_0_BLOCK_BYTES: u64 = 22u64
 pub const Q4_K_BLOCK_BYTES: u64 = 144u64
 pub const Q6_K_BLOCK_BYTES: u64 = 210u64
+
+/// Branchless SWAR: spreads bits `0..7` of `b` to bit `4` (`0x10`) of bytes `0..7` in a `u64`.
+@inline(always)
+@overflow(wrap)
+priv fn spread_bits_to_bit4(b: u64) -> u64 {
+    let t = (b * 0x0101_0101_0101_0101u64) & 0x8040_2010_0804_0201u64
+    ((t + 0x7F7F_7F7F_7F7F_7F7Fu64) & 0x8080_8080_8080_8080u64) >> 3
+}
+
+/// Branchless SWAR: extracts signed `i8` byte at index `idx` from a packed `u64` as `f32`.
+@inline(always)
+@overflow(wrap)
+priv fn i8_from_u64_lane(word: u64, idx: u64) -> f32 {
+    let b = ((word >> (idx * 8u64)) & 255u64).to_i32()
+    ((b ^ 128i32) - 128i32).to_f32()
+}
 
 /// Dequantizes one GGML `Q5_0` block (`22 B` -> `32` floats).
 /// Layout: `d: f16 (2B)`, `qh: u32 (4B)`, `qs: [u8; 16]`.
@@ -58,35 +75,33 @@ pub fn dot_q5_0_bytes(w_bytes: [u8], w_off: u64, x: [f32]) -> f32 {
     total
 }
 
-/// Hardware `sdot` `Q5_0 × Q8_0` dot product (`32` weights/block, zero-subtraction `xsum` trick).
+/// Hardware `sdot` `Q5_0 × Q8_0` dot product (`32` weights/block, branchless SWAR unpack).
+@overflow(wrap)
 pub fn dot_q5_0_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32], xsum: [i32]) -> f32 {
     let blocks = xd.len()
     let zero4 = std.simd.i32x4.splat(0i32)
     let tmp: [u8; 16] = [0u8; 16]
+    let mask = 0x0F0F_0F0F_0F0F_0F0Fu64
     let total: f32 = 0.0f32
     let b: u64 = 0u64
     while b < blocks {
         let off = w_off + b * Q5_0_BLOCK_BYTES
-        let d = f16_to_f32(std.bytes.load_u16_le(w_bytes, off))
-        let qh = std.bytes.load_u32_le(w_bytes, off + 2u64)
-        let qs_off = off + 6u64
+        let d = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, off)).to_f32()
+        let qh = std.bytes.load_u32_le(w_bytes, off + 2u64).to_u64()
+        let p0 = std.bytes.load_u64_le(w_bytes, off + 6u64)
+        let p1 = std.bytes.load_u64_le(w_bytes, off + 14u64)
         let xbase = b * QUANT_BLOCK
 
-        let j: u64 = 0u64
-        while j < 16u64 {
-            let ju = j.to_u32()
-            tmp[j] = (w_bytes[qs_off + j] & 15u8) | ((((qh >> ju) & 1u32) << 4).to_u8())
-            j += 1u64
-        }
-        let acc = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xbase))
+        let vx0 = std.simd.i8x16.load_slice(xq, xbase)
+        let vx1 = std.simd.i8x16.load_slice(xq, xbase + 16u64)
 
-        let j2: u64 = 0u64
-        while j2 < 16u64 {
-            let ju = j2.to_u32() + 16u32
-            tmp[j2] = (w_bytes[qs_off + j2] >> 4) | ((((qh >> ju) & 1u32) << 4).to_u8())
-            j2 += 1u64
-        }
-        acc = std.simd.i8x16.sdot(acc, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xbase + 16u64))
+        std.bytes.store_u64_le_slice(mut tmp, 0u64, (p0 & mask) | spread_bits_to_bit4(qh & 255u64))
+        std.bytes.store_u64_le_slice(mut tmp, 8u64, (p1 & mask) | spread_bits_to_bit4((qh >> 8) & 255u64))
+        let acc = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx0)
+
+        std.bytes.store_u64_le_slice(mut tmp, 0u64, ((p0 >> 4) & mask) | spread_bits_to_bit4((qh >> 16) & 255u64))
+        std.bytes.store_u64_le_slice(mut tmp, 8u64, ((p1 >> 4) & mask) | spread_bits_to_bit4((qh >> 24) & 255u64))
+        acc = std.simd.i8x16.sdot(acc, std.simd.i8x16.load(tmp, 0u64), vx1)
 
         let dot_i = std.simd.i32x4.reduce_add(acc) - 16i32 * xsum[b]
         total += dot_i.to_f32() * (d * xd[b])
@@ -95,6 +110,102 @@ pub fn dot_q5_0_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32], xsum: [i32]
     total
 }
 
+/// 4-row tiled hardware `sdot` `Q5_0 × Q8_0` (reuses `xq`, `xd`, `xsum` across 4 rows).
+@overflow(wrap)
+pub fn dot4_q5_0_q8_0(
+    w_bytes: [u8],
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+) -> (f32, f32, f32, f32) {
+    let blocks = xd.len()
+    let row_bytes = blocks * Q5_0_BLOCK_BYTES
+    let x_needed = blocks * QUANT_BLOCK
+    if w0 + row_bytes > w_bytes.len()
+        || w1 + row_bytes > w_bytes.len()
+        || w2 + row_bytes > w_bytes.len()
+        || w3 + row_bytes > w_bytes.len()
+        || x_needed > xq.len()
+    {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let rw0: [u8] = w_bytes[w0..w0 + row_bytes]
+    let rw1: [u8] = w_bytes[w1..w1 + row_bytes]
+    let rw2: [u8] = w_bytes[w2..w2 + row_bytes]
+    let rw3: [u8] = w_bytes[w3..w3 + row_bytes]
+    let xv: [i8] = xq[0..x_needed]
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let tmp: [u8; 16] = [0u8; 16]
+    let mask = 0x0F0F_0F0F_0F0F_0F0Fu64
+    let t0: f32 = 0.0f32
+    let t1: f32 = 0.0f32
+    let t2: f32 = 0.0f32
+    let t3: f32 = 0.0f32
+    let b: u64 = 0u64
+    let boff: u64 = 0u64
+    let xbase: u64 = 0u64
+    while b < blocks {
+        let vx0 = std.simd.i8x16.load_slice(xv, xbase)
+        let vx1 = std.simd.i8x16.load_slice(xv, xbase + 16u64)
+        let xdb = xd[b]
+        let bias = 16i32 * xsum[b]
+
+        let qh0 = std.bytes.load_u32_le(rw0, boff + 2u64).to_u64()
+        let p0a = std.bytes.load_u64_le(rw0, boff + 6u64)
+        let p0b = std.bytes.load_u64_le(rw0, boff + 14u64)
+        std.bytes.store_u64_le_slice(mut tmp, 0u64, (p0a & mask) | spread_bits_to_bit4(qh0 & 255u64))
+        std.bytes.store_u64_le_slice(mut tmp, 8u64, (p0b & mask) | spread_bits_to_bit4((qh0 >> 8) & 255u64))
+        let a0 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx0)
+        std.bytes.store_u64_le_slice(mut tmp, 0u64, ((p0a >> 4) & mask) | spread_bits_to_bit4((qh0 >> 16) & 255u64))
+        std.bytes.store_u64_le_slice(mut tmp, 8u64, ((p0b >> 4) & mask) | spread_bits_to_bit4((qh0 >> 24) & 255u64))
+        a0 = std.simd.i8x16.sdot(a0, std.simd.i8x16.load(tmp, 0u64), vx1)
+        t0 += (std.simd.i32x4.reduce_add(a0) - bias).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(rw0, boff)).to_f32() * xdb)
+
+        let qh1 = std.bytes.load_u32_le(rw1, boff + 2u64).to_u64()
+        let p1a = std.bytes.load_u64_le(rw1, boff + 6u64)
+        let p1b = std.bytes.load_u64_le(rw1, boff + 14u64)
+        std.bytes.store_u64_le_slice(mut tmp, 0u64, (p1a & mask) | spread_bits_to_bit4(qh1 & 255u64))
+        std.bytes.store_u64_le_slice(mut tmp, 8u64, (p1b & mask) | spread_bits_to_bit4((qh1 >> 8) & 255u64))
+        let a1 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx0)
+        std.bytes.store_u64_le_slice(mut tmp, 0u64, ((p1a >> 4) & mask) | spread_bits_to_bit4((qh1 >> 16) & 255u64))
+        std.bytes.store_u64_le_slice(mut tmp, 8u64, ((p1b >> 4) & mask) | spread_bits_to_bit4((qh1 >> 24) & 255u64))
+        a1 = std.simd.i8x16.sdot(a1, std.simd.i8x16.load(tmp, 0u64), vx1)
+        t1 += (std.simd.i32x4.reduce_add(a1) - bias).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(rw1, boff)).to_f32() * xdb)
+
+        let qh2 = std.bytes.load_u32_le(rw2, boff + 2u64).to_u64()
+        let p2a = std.bytes.load_u64_le(rw2, boff + 6u64)
+        let p2b = std.bytes.load_u64_le(rw2, boff + 14u64)
+        std.bytes.store_u64_le_slice(mut tmp, 0u64, (p2a & mask) | spread_bits_to_bit4(qh2 & 255u64))
+        std.bytes.store_u64_le_slice(mut tmp, 8u64, (p2b & mask) | spread_bits_to_bit4((qh2 >> 8) & 255u64))
+        let a2 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx0)
+        std.bytes.store_u64_le_slice(mut tmp, 0u64, ((p2a >> 4) & mask) | spread_bits_to_bit4((qh2 >> 16) & 255u64))
+        std.bytes.store_u64_le_slice(mut tmp, 8u64, ((p2b >> 4) & mask) | spread_bits_to_bit4((qh2 >> 24) & 255u64))
+        a2 = std.simd.i8x16.sdot(a2, std.simd.i8x16.load(tmp, 0u64), vx1)
+        t2 += (std.simd.i32x4.reduce_add(a2) - bias).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(rw2, boff)).to_f32() * xdb)
+
+        let qh3 = std.bytes.load_u32_le(rw3, boff + 2u64).to_u64()
+        let p3a = std.bytes.load_u64_le(rw3, boff + 6u64)
+        let p3b = std.bytes.load_u64_le(rw3, boff + 14u64)
+        std.bytes.store_u64_le_slice(mut tmp, 0u64, (p3a & mask) | spread_bits_to_bit4(qh3 & 255u64))
+        std.bytes.store_u64_le_slice(mut tmp, 8u64, (p3b & mask) | spread_bits_to_bit4((qh3 >> 8) & 255u64))
+        let a3 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx0)
+        std.bytes.store_u64_le_slice(mut tmp, 0u64, ((p3a >> 4) & mask) | spread_bits_to_bit4((qh3 >> 16) & 255u64))
+        std.bytes.store_u64_le_slice(mut tmp, 8u64, ((p3b >> 4) & mask) | spread_bits_to_bit4((qh3 >> 24) & 255u64))
+        a3 = std.simd.i8x16.sdot(a3, std.simd.i8x16.load(tmp, 0u64), vx1)
+        t3 += (std.simd.i32x4.reduce_add(a3) - bias).to_f32() * (std.f16.from_bits(std.bytes.load_u16_le(rw3, boff)).to_f32() * xdb)
+
+        b += 1u64
+        boff += Q5_0_BLOCK_BYTES
+        xbase += QUANT_BLOCK
+    }
+    (t0, t1, t2, t3)
+}
+
+@inline(always)
 priv fn get_scale_min_k4(j: u64, src: [u8], sc_off: u64) -> (u8, u8) {
     if j < 4u64 {
         (src[sc_off + j] & 63u8, src[sc_off + j + 4u64] & 63u8)
@@ -102,6 +213,29 @@ priv fn get_scale_min_k4(j: u64, src: [u8], sc_off: u64) -> (u8, u8) {
         let d = (src[sc_off + j + 4u64] & 15u8) | ((src[sc_off + j - 4u64] >> 6) << 4)
         let m = (src[sc_off + j + 4u64] >> 4) | ((src[sc_off + j] >> 6) << 4)
         (d, m)
+    }
+}
+
+/// Branchlessly decodes one `Q4_K` scale/min pair `(sc, m)` for group `grp = 0..3`.
+@inline(always)
+@overflow(wrap)
+priv fn q4k_pair_sm(s0: u64, s1: u64, grp: u64) -> (f32, f32, f32, f32) {
+    if grp == 0u64 {
+        ((s0 & 63u64).to_f32(), ((s0 >> 32) & 63u64).to_f32(), ((s0 >> 8) & 63u64).to_f32(), ((s0 >> 40) & 63u64).to_f32())
+    } else if grp == 1u64 {
+        (((s0 >> 16) & 63u64).to_f32(), ((s0 >> 48) & 63u64).to_f32(), ((s0 >> 24) & 63u64).to_f32(), ((s0 >> 56) & 63u64).to_f32())
+    } else if grp == 2u64 {
+        let d0 = (s1 & 15u64) | (((s0 >> 6) & 3u64) << 4)
+        let m0 = ((s1 >> 4) & 15u64) | (((s0 >> 38) & 3u64) << 4)
+        let d1 = ((s1 >> 8) & 15u64) | (((s0 >> 14) & 3u64) << 4)
+        let m1 = ((s1 >> 12) & 15u64) | (((s0 >> 46) & 3u64) << 4)
+        (d0.to_f32(), m0.to_f32(), d1.to_f32(), m1.to_f32())
+    } else {
+        let d0 = ((s1 >> 16) & 15u64) | (((s0 >> 22) & 3u64) << 4)
+        let m0 = ((s1 >> 20) & 15u64) | (((s0 >> 54) & 3u64) << 4)
+        let d1 = ((s1 >> 24) & 15u64) | (((s0 >> 30) & 3u64) << 4)
+        let m1 = ((s1 >> 28) & 15u64) | (((s0 >> 62) & 3u64) << 4)
+        (d0.to_f32(), m0.to_f32(), d1.to_f32(), m1.to_f32())
     }
 }
 
@@ -195,6 +329,206 @@ pub fn dot_q4_k_bytes(w_bytes: [u8], w_off: u64, x: [f32]) -> f32 {
     total
 }
 
+/// Hardware `sdot` `Q4_K × Q8_0` dot product (`256` weights per super-block, packed scale loads).
+@overflow(wrap)
+pub fn dot_q4_k_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32], xsum: [i32]) -> f32 {
+    let blocks = xd.len() / 8u64
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let tmp: [u8; 16] = [0u8; 16]
+    let mask = 0x0F0F_0F0F_0F0F_0F0Fu64
+    let total: f32 = 0.0f32
+    let b: u64 = 0u64
+    while b < blocks {
+        let off = w_off + b * Q4_K_BLOCK_BYTES
+        let d = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, off)).to_f32()
+        let dmin = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, off + 2u64)).to_f32()
+        let s0 = std.bytes.load_u64_le(w_bytes, off + 4u64)
+        let s1 = std.bytes.load_u32_le(w_bytes, off + 12u64).to_u64()
+        let qs_off = off + 16u64
+        let xblk_base = b * 8u64
+        let b_pos: f32 = 0.0f32
+        let b_neg: f32 = 0.0f32
+
+        let grp: u64 = 0u64
+        while grp < 4u64 {
+            let sm = q4k_pair_sm(s0, s1, grp)
+            let qbase = qs_off + grp * 32u64
+            let xb0 = xblk_base + grp * 2u64
+            let xb1 = xb0 + 1u64
+            let xq0 = xb0 * QUANT_BLOCK
+            let xq1 = xb1 * QUANT_BLOCK
+
+            let p0 = std.bytes.load_u64_le(w_bytes, qbase)
+            let p1 = std.bytes.load_u64_le(w_bytes, qbase + 8u64)
+            let p2 = std.bytes.load_u64_le(w_bytes, qbase + 16u64)
+            let p3 = std.bytes.load_u64_le(w_bytes, qbase + 24u64)
+
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, p0 & mask)
+            std.bytes.store_u64_le_slice(mut tmp, 8u64, p1 & mask)
+            let acc_lo = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq0))
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, p2 & mask)
+            std.bytes.store_u64_le_slice(mut tmp, 8u64, p3 & mask)
+            acc_lo = std.simd.i8x16.sdot(acc_lo, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq0 + 16u64))
+
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (p0 >> 4) & mask)
+            std.bytes.store_u64_le_slice(mut tmp, 8u64, (p1 >> 4) & mask)
+            let acc_hi = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq1))
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (p2 >> 4) & mask)
+            std.bytes.store_u64_le_slice(mut tmp, 8u64, (p3 >> 4) & mask)
+            acc_hi = std.simd.i8x16.sdot(acc_hi, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq1 + 16u64))
+
+            let xd0 = xd[xb0]
+            let xd1 = xd[xb1]
+            b_pos += xd0 * sm.0 * std.simd.i32x4.reduce_add(acc_lo).to_f32()
+            b_pos += xd1 * sm.2 * std.simd.i32x4.reduce_add(acc_hi).to_f32()
+            b_neg += xd0 * sm.1 * xsum[xb0].to_f32()
+            b_neg += xd1 * sm.3 * xsum[xb1].to_f32()
+            grp += 1u64
+        }
+        total += d * b_pos - dmin * b_neg
+        b += 1u64
+    }
+    total
+}
+
+/// 4-row tiled hardware `sdot` `Q4_K × Q8_0` (reuses `xq`, `xd`, `xsum` across 4 rows).
+@overflow(wrap)
+pub fn dot4_q4_k_q8_0(
+    w_bytes: [u8],
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    xq: [i8],
+    xd: [f32],
+    xsum: [i32],
+) -> (f32, f32, f32, f32) {
+    let blocks = xd.len() / 8u64
+    let row_bytes = blocks * Q4_K_BLOCK_BYTES
+    let x_needed = blocks * QK_K
+    if w0 + row_bytes > w_bytes.len()
+        || w1 + row_bytes > w_bytes.len()
+        || w2 + row_bytes > w_bytes.len()
+        || w3 + row_bytes > w_bytes.len()
+        || x_needed > xq.len()
+    {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let rw0: [u8] = w_bytes[w0..w0 + row_bytes]
+    let rw1: [u8] = w_bytes[w1..w1 + row_bytes]
+    let rw2: [u8] = w_bytes[w2..w2 + row_bytes]
+    let rw3: [u8] = w_bytes[w3..w3 + row_bytes]
+    let xv: [i8] = xq[0..x_needed]
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let tmp: [u8; 16] = [0u8; 16]
+    let mask = 0x0F0F_0F0F_0F0F_0F0Fu64
+    let t0: f32 = 0.0f32
+    let t1: f32 = 0.0f32
+    let t2: f32 = 0.0f32
+    let t3: f32 = 0.0f32
+    let b: u64 = 0u64
+    let boff: u64 = 0u64
+    while b < blocks {
+        let xblk_base = b * 8u64
+
+        let s0a = std.bytes.load_u64_le(rw0, boff + 4u64)
+        let s0b = std.bytes.load_u32_le(rw0, boff + 12u64).to_u64()
+        let s1a = std.bytes.load_u64_le(rw1, boff + 4u64)
+        let s1b = std.bytes.load_u32_le(rw1, boff + 12u64).to_u64()
+        let s2a = std.bytes.load_u64_le(rw2, boff + 4u64)
+        let s2b = std.bytes.load_u32_le(rw2, boff + 12u64).to_u64()
+        let s3a = std.bytes.load_u64_le(rw3, boff + 4u64)
+        let s3b = std.bytes.load_u32_le(rw3, boff + 12u64).to_u64()
+
+        let bp0: f32 = 0.0f32; let bn0: f32 = 0.0f32
+        let bp1: f32 = 0.0f32; let bn1: f32 = 0.0f32
+        let bp2: f32 = 0.0f32; let bn2: f32 = 0.0f32
+        let bp3: f32 = 0.0f32; let bn3: f32 = 0.0f32
+
+        let grp: u64 = 0u64
+        while grp < 4u64 {
+            let qg = boff + 16u64 + grp * 32u64
+            let xb0 = xblk_base + grp * 2u64
+            let xb1 = xb0 + 1u64
+            let xq0 = xb0 * QUANT_BLOCK
+            let xq1 = xb1 * QUANT_BLOCK
+            let vx0a = std.simd.i8x16.load_slice(xv, xq0)
+            let vx0b = std.simd.i8x16.load_slice(xv, xq0 + 16u64)
+            let vx1a = std.simd.i8x16.load_slice(xv, xq1)
+            let vx1b = std.simd.i8x16.load_slice(xv, xq1 + 16u64)
+            let xd0 = xd[xb0]; let xd1 = xd[xb1]
+            let xs0 = xd0 * xsum[xb0].to_f32()
+            let xs1 = xd1 * xsum[xb1].to_f32()
+
+            let sm0 = q4k_pair_sm(s0a, s0b, grp)
+            let p0 = std.bytes.load_u64_le(rw0, qg); let p1 = std.bytes.load_u64_le(rw0, qg + 8u64)
+            let p2 = std.bytes.load_u64_le(rw0, qg + 16u64); let p3 = std.bytes.load_u64_le(rw0, qg + 24u64)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, p0 & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, p1 & mask)
+            let al = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx0a)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, p2 & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, p3 & mask)
+            al = std.simd.i8x16.sdot(al, std.simd.i8x16.load(tmp, 0u64), vx0b)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (p0 >> 4) & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, (p1 >> 4) & mask)
+            let ah = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx1a)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (p2 >> 4) & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, (p3 >> 4) & mask)
+            ah = std.simd.i8x16.sdot(ah, std.simd.i8x16.load(tmp, 0u64), vx1b)
+            bp0 += xd0 * sm0.0 * std.simd.i32x4.reduce_add(al).to_f32() + xd1 * sm0.2 * std.simd.i32x4.reduce_add(ah).to_f32()
+            bn0 += xs0 * sm0.1 + xs1 * sm0.3
+
+            let sm1 = q4k_pair_sm(s1a, s1b, grp)
+            let r0 = std.bytes.load_u64_le(rw1, qg); let r1 = std.bytes.load_u64_le(rw1, qg + 8u64)
+            let r2 = std.bytes.load_u64_le(rw1, qg + 16u64); let r3 = std.bytes.load_u64_le(rw1, qg + 24u64)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, r0 & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, r1 & mask)
+            al = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx0a)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, r2 & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, r3 & mask)
+            al = std.simd.i8x16.sdot(al, std.simd.i8x16.load(tmp, 0u64), vx0b)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (r0 >> 4) & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, (r1 >> 4) & mask)
+            ah = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx1a)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (r2 >> 4) & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, (r3 >> 4) & mask)
+            ah = std.simd.i8x16.sdot(ah, std.simd.i8x16.load(tmp, 0u64), vx1b)
+            bp1 += xd0 * sm1.0 * std.simd.i32x4.reduce_add(al).to_f32() + xd1 * sm1.2 * std.simd.i32x4.reduce_add(ah).to_f32()
+            bn1 += xs0 * sm1.1 + xs1 * sm1.3
+
+            let sm2 = q4k_pair_sm(s2a, s2b, grp)
+            let u0 = std.bytes.load_u64_le(rw2, qg); let u1 = std.bytes.load_u64_le(rw2, qg + 8u64)
+            let u2 = std.bytes.load_u64_le(rw2, qg + 16u64); let u3 = std.bytes.load_u64_le(rw2, qg + 24u64)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, u0 & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, u1 & mask)
+            al = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx0a)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, u2 & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, u3 & mask)
+            al = std.simd.i8x16.sdot(al, std.simd.i8x16.load(tmp, 0u64), vx0b)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (u0 >> 4) & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, (u1 >> 4) & mask)
+            ah = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx1a)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (u2 >> 4) & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, (u3 >> 4) & mask)
+            ah = std.simd.i8x16.sdot(ah, std.simd.i8x16.load(tmp, 0u64), vx1b)
+            bp2 += xd0 * sm2.0 * std.simd.i32x4.reduce_add(al).to_f32() + xd1 * sm2.2 * std.simd.i32x4.reduce_add(ah).to_f32()
+            bn2 += xs0 * sm2.1 + xs1 * sm2.3
+
+            let sm3 = q4k_pair_sm(s3a, s3b, grp)
+            let v0 = std.bytes.load_u64_le(rw3, qg); let v1 = std.bytes.load_u64_le(rw3, qg + 8u64)
+            let v2 = std.bytes.load_u64_le(rw3, qg + 16u64); let v3 = std.bytes.load_u64_le(rw3, qg + 24u64)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, v0 & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, v1 & mask)
+            al = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx0a)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, v2 & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, v3 & mask)
+            al = std.simd.i8x16.sdot(al, std.simd.i8x16.load(tmp, 0u64), vx0b)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (v0 >> 4) & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, (v1 >> 4) & mask)
+            ah = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx1a)
+            std.bytes.store_u64_le_slice(mut tmp, 0u64, (v2 >> 4) & mask); std.bytes.store_u64_le_slice(mut tmp, 8u64, (v3 >> 4) & mask)
+            ah = std.simd.i8x16.sdot(ah, std.simd.i8x16.load(tmp, 0u64), vx1b)
+            bp3 += xd0 * sm3.0 * std.simd.i32x4.reduce_add(al).to_f32() + xd1 * sm3.2 * std.simd.i32x4.reduce_add(ah).to_f32()
+            bn3 += xs0 * sm3.1 + xs1 * sm3.3
+
+            grp += 1u64
+        }
+
+        t0 += std.f16.from_bits(std.bytes.load_u16_le(rw0, boff)).to_f32() * bp0 - std.f16.from_bits(std.bytes.load_u16_le(rw0, boff + 2u64)).to_f32() * bn0
+        t1 += std.f16.from_bits(std.bytes.load_u16_le(rw1, boff)).to_f32() * bp1 - std.f16.from_bits(std.bytes.load_u16_le(rw1, boff + 2u64)).to_f32() * bn1
+        t2 += std.f16.from_bits(std.bytes.load_u16_le(rw2, boff)).to_f32() * bp2 - std.f16.from_bits(std.bytes.load_u16_le(rw2, boff + 2u64)).to_f32() * bn2
+        t3 += std.f16.from_bits(std.bytes.load_u16_le(rw3, boff)).to_f32() * bp3 - std.f16.from_bits(std.bytes.load_u16_le(rw3, boff + 2u64)).to_f32() * bn3
+        b += 1u64
+        boff += Q4_K_BLOCK_BYTES
+    }
+    (t0, t1, t2, t3)
+}
+
 /// Dequantizes one GGML `Q6_K` super-block (`210 B` -> `256` floats).
 /// Layout: `ql: [u8; 128]`, `qh: [u8; 64]`, `scales: [i8; 16]`, `d: f16 (2B)`.
 pub fn dequant_q6_k_block(src: [u8], off: u64, mut dst: [f32]) {
@@ -277,74 +611,19 @@ pub fn dot_q6_k_bytes(w_bytes: [u8], w_off: u64, x: [f32]) -> f32 {
     total
 }
 
-/// Hardware `sdot` `Q4_K × Q8_0` dot product (`256` weights per super-block).
-pub fn dot_q4_k_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32], xsum: [i32]) -> f32 {
-    let blocks = xd.len() / 8u64
-    let zero4 = std.simd.i32x4.splat(0i32)
-    let tmp: [u8; 16] = [0u8; 16]
-    let mask = 0x0F0F_0F0F_0F0F_0F0Fu64
-    let total: f32 = 0.0f32
-    let b: u64 = 0u64
-    while b < blocks {
-        let off = w_off + b * Q4_K_BLOCK_BYTES
-        let d = f16_to_f32(std.bytes.load_u16_le(w_bytes, off))
-        let dmin = f16_to_f32(std.bytes.load_u16_le(w_bytes, off + 2u64))
-        let sc_off = off + 4u64
-        let qs_off = off + 16u64
-        let xblk_base = b * 8u64
-
-        let grp: u64 = 0u64
-        while grp < 4u64 {
-            let sm0 = get_scale_min_k4(grp * 2u64, w_bytes, sc_off)
-            let sm1 = get_scale_min_k4(grp * 2u64 + 1u64, w_bytes, sc_off)
-            let qbase = qs_off + grp * 32u64
-            let xb0 = xblk_base + grp * 2u64
-            let xb1 = xb0 + 1u64
-            let xq0 = xb0 * QUANT_BLOCK
-            let xq1 = xb1 * QUANT_BLOCK
-
-            // Process 32 packed bytes -> 32 low nibbles dot xq0, 32 high nibbles dot xq1
-            let p0 = std.bytes.load_u64_le(w_bytes, qbase)
-            let p1 = std.bytes.load_u64_le(w_bytes, qbase + 8u64)
-            let p2 = std.bytes.load_u64_le(w_bytes, qbase + 16u64)
-            let p3 = std.bytes.load_u64_le(w_bytes, qbase + 24u64)
-
-            std.bytes.store_u64_le_slice(mut tmp, 0u64, p0 & mask)
-            std.bytes.store_u64_le_slice(mut tmp, 8u64, p1 & mask)
-            let acc_lo = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq0))
-            std.bytes.store_u64_le_slice(mut tmp, 0u64, p2 & mask)
-            std.bytes.store_u64_le_slice(mut tmp, 8u64, p3 & mask)
-            acc_lo = std.simd.i8x16.sdot(acc_lo, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq0 + 16u64))
-
-            std.bytes.store_u64_le_slice(mut tmp, 0u64, (p0 >> 4) & mask)
-            std.bytes.store_u64_le_slice(mut tmp, 8u64, (p1 >> 4) & mask)
-            let acc_hi = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq1))
-            std.bytes.store_u64_le_slice(mut tmp, 0u64, (p2 >> 4) & mask)
-            std.bytes.store_u64_le_slice(mut tmp, 8u64, (p3 >> 4) & mask)
-            acc_hi = std.simd.i8x16.sdot(acc_hi, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, xq1 + 16u64))
-
-            let sum0 = std.simd.i32x4.reduce_add(acc_lo).to_f32()
-            let sum1 = std.simd.i32x4.reduce_add(acc_hi).to_f32()
-            total += xd[xb0] * (d * sm0.0.to_f32() * sum0 - dmin * sm0.1.to_f32() * xsum[xb0].to_f32())
-            total += xd[xb1] * (d * sm1.0.to_f32() * sum1 - dmin * sm1.1.to_f32() * xsum[xb1].to_f32())
-            grp += 1u64
-        }
-        b += 1u64
-    }
-    total
-}
-
+@inline(always)
+@overflow(wrap)
 priv fn unpack_q6_i8_u64(lo: u64, hi_bits: u64) -> u64 {
     let m4 = 0x0F0F_0F0F_0F0F_0F0Fu64
     let m2 = 0x0303_0303_0303_0303u64
     let m80 = 0x8080_8080_8080_8080u64
     let m20 = 0x2020_2020_2020_2020u64
     let u = (lo & m4) | ((hi_bits & m2) << 4)
-    // Branchless per-byte subtract 32: (u|0x80) >= 0x80 so subtracting 0x20 never borrows.
     ((u | m80) - m20) ^ m80
 }
 
-/// Hardware `sdot` `Q6_K × Q8_0` dot product (`256` weights per super-block).
+/// Hardware `sdot` `Q6_K × Q8_0` dot product (`256` weights per super-block, packed `u64` scales).
+@overflow(wrap)
 pub fn dot_q6_k_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32]) -> f32 {
     let blocks = xd.len() / 8u64
     let zero4 = std.simd.i32x4.splat(0i32)
@@ -353,19 +632,18 @@ pub fn dot_q6_k_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32]) -> f32 {
     let b: u64 = 0u64
     while b < blocks {
         let off = w_off + b * Q6_K_BLOCK_BYTES
-        let ql_off = off
-        let qh_off = off + 128u64
-        let sc_off = off + 192u64
-        let d = f16_to_f32(std.bytes.load_u16_le(w_bytes, off + 208u64))
+        let d = std.f16.from_bits(std.bytes.load_u16_le(w_bytes, off + 208u64)).to_f32()
         let xblk_base = b * 8u64
 
         let half: u64 = 0u64
         while half < 2u64 {
-            let ql_b = ql_off + half * 64u64
-            let qh_b = qh_off + half * 32u64
-            let sc_b = sc_off + half * 8u64
+            let ql_b = off + half * 64u64
+            let qh_b = off + 128u64 + half * 32u64
+            let sc_w = std.bytes.load_u64_le(w_bytes, off + 192u64 + half * 8u64)
             let xblk = xblk_base + half * 4u64
             let x_b = xblk * QUANT_BLOCK
+            let xd0 = xd[xblk]; let xd1 = xd[xblk + 1u64]
+            let xd2 = xd[xblk + 2u64]; let xd3 = xd[xblk + 3u64]
             let hsum: f32 = 0.0f32
 
             let seg: u64 = 0u64
@@ -394,10 +672,10 @@ pub fn dot_q6_k_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32]) -> f32 {
                 std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(qlo1_b >> 4, qhi_b >> 6))
                 let a4 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), std.simd.i8x16.load_slice(xq, x_b + 96u64 + s16))
 
-                hsum += std.simd.i32x4.reduce_add(a1).to_f32() * (read_i8(w_bytes, sc_b + seg).to_f32() * xd[xblk])
-                hsum += std.simd.i32x4.reduce_add(a2).to_f32() * (read_i8(w_bytes, sc_b + seg + 2u64).to_f32() * xd[xblk + 1u64])
-                hsum += std.simd.i32x4.reduce_add(a3).to_f32() * (read_i8(w_bytes, sc_b + seg + 4u64).to_f32() * xd[xblk + 2u64])
-                hsum += std.simd.i32x4.reduce_add(a4).to_f32() * (read_i8(w_bytes, sc_b + seg + 6u64).to_f32() * xd[xblk + 3u64])
+                hsum += std.simd.i32x4.reduce_add(a1).to_f32() * (i8_from_u64_lane(sc_w, seg) * xd0)
+                hsum += std.simd.i32x4.reduce_add(a2).to_f32() * (i8_from_u64_lane(sc_w, seg + 2u64) * xd1)
+                hsum += std.simd.i32x4.reduce_add(a3).to_f32() * (i8_from_u64_lane(sc_w, seg + 4u64) * xd2)
+                hsum += std.simd.i32x4.reduce_add(a4).to_f32() * (i8_from_u64_lane(sc_w, seg + 6u64) * xd3)
                 seg += 1u64
             }
             total += d * hsum
@@ -406,4 +684,146 @@ pub fn dot_q6_k_q8_0(w_bytes: [u8], w_off: u64, xq: [i8], xd: [f32]) -> f32 {
         b += 1u64
     }
     total
+}
+
+/// 4-row tiled hardware `sdot` `Q6_K × Q8_0` (reuses `xq` and `xd` across 4 rows).
+@overflow(wrap)
+pub fn dot4_q6_k_q8_0(
+    w_bytes: [u8],
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    w3: u64,
+    xq: [i8],
+    xd: [f32],
+) -> (f32, f32, f32, f32) {
+    let blocks = xd.len() / 8u64
+    let row_bytes = blocks * Q6_K_BLOCK_BYTES
+    let x_needed = blocks * QK_K
+    if w0 + row_bytes > w_bytes.len()
+        || w1 + row_bytes > w_bytes.len()
+        || w2 + row_bytes > w_bytes.len()
+        || w3 + row_bytes > w_bytes.len()
+        || x_needed > xq.len()
+    {
+        return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    }
+    let rw0: [u8] = w_bytes[w0..w0 + row_bytes]
+    let rw1: [u8] = w_bytes[w1..w1 + row_bytes]
+    let rw2: [u8] = w_bytes[w2..w2 + row_bytes]
+    let rw3: [u8] = w_bytes[w3..w3 + row_bytes]
+    let xv: [i8] = xq[0..x_needed]
+    let zero4 = std.simd.i32x4.splat(0i32)
+    let tmp: [u8; 16] = [0u8; 16]
+    let t0: f32 = 0.0f32
+    let t1: f32 = 0.0f32
+    let t2: f32 = 0.0f32
+    let t3: f32 = 0.0f32
+    let b: u64 = 0u64
+    let boff: u64 = 0u64
+    while b < blocks {
+        let xblk_base = b * 8u64
+
+        let half: u64 = 0u64
+        while half < 2u64 {
+            let h64 = boff + half * 64u64
+            let h32 = boff + 128u64 + half * 32u64
+            let hsc = boff + 192u64 + half * 8u64
+            let xblk = xblk_base + half * 4u64
+            let x_b = xblk * QUANT_BLOCK
+            let xd0 = xd[xblk]; let xd1 = xd[xblk + 1u64]
+            let xd2 = xd[xblk + 2u64]; let xd3 = xd[xblk + 3u64]
+
+            let sc0 = std.bytes.load_u64_le(rw0, hsc)
+            let sc1 = std.bytes.load_u64_le(rw1, hsc)
+            let sc2 = std.bytes.load_u64_le(rw2, hsc)
+            let sc3 = std.bytes.load_u64_le(rw3, hsc)
+            let hs0: f32 = 0.0f32; let hs1: f32 = 0.0f32
+            let hs2: f32 = 0.0f32; let hs3: f32 = 0.0f32
+
+            let seg: u64 = 0u64
+            while seg < 2u64 {
+                let s16 = seg * 16u64
+                let vx1 = std.simd.i8x16.load_slice(xv, x_b + s16)
+                let vx2 = std.simd.i8x16.load_slice(xv, x_b + 32u64 + s16)
+                let vx3 = std.simd.i8x16.load_slice(xv, x_b + 64u64 + s16)
+                let vx4 = std.simd.i8x16.load_slice(xv, x_b + 96u64 + s16)
+
+                let ql0 = h64 + s16; let qh0 = h32 + s16
+                let a = std.bytes.load_u64_le(rw0, ql0); let bb = std.bytes.load_u64_le(rw0, ql0 + 8u64)
+                let c = std.bytes.load_u64_le(rw0, ql0 + 32u64); let dd = std.bytes.load_u64_le(rw0, ql0 + 40u64)
+                let e = std.bytes.load_u64_le(rw0, qh0); let ff = std.bytes.load_u64_le(rw0, qh0 + 8u64)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(a, e)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(bb, ff))
+                let p1 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx1)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(c, e >> 2)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(dd, ff >> 2))
+                let p2 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx2)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(a >> 4, e >> 4)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(bb >> 4, ff >> 4))
+                let p3 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx3)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(c >> 4, e >> 6)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(dd >> 4, ff >> 6))
+                let p4 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx4)
+                hs0 += std.simd.i32x4.reduce_add(p1).to_f32() * (i8_from_u64_lane(sc0, seg) * xd0)
+                    + std.simd.i32x4.reduce_add(p2).to_f32() * (i8_from_u64_lane(sc0, seg + 2u64) * xd1)
+                    + std.simd.i32x4.reduce_add(p3).to_f32() * (i8_from_u64_lane(sc0, seg + 4u64) * xd2)
+                    + std.simd.i32x4.reduce_add(p4).to_f32() * (i8_from_u64_lane(sc0, seg + 6u64) * xd3)
+
+                a = std.bytes.load_u64_le(rw1, ql0); bb = std.bytes.load_u64_le(rw1, ql0 + 8u64)
+                c = std.bytes.load_u64_le(rw1, ql0 + 32u64); dd = std.bytes.load_u64_le(rw1, ql0 + 40u64)
+                e = std.bytes.load_u64_le(rw1, qh0); ff = std.bytes.load_u64_le(rw1, qh0 + 8u64)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(a, e)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(bb, ff))
+                p1 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx1)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(c, e >> 2)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(dd, ff >> 2))
+                p2 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx2)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(a >> 4, e >> 4)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(bb >> 4, ff >> 4))
+                p3 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx3)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(c >> 4, e >> 6)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(dd >> 4, ff >> 6))
+                p4 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx4)
+                hs1 += std.simd.i32x4.reduce_add(p1).to_f32() * (i8_from_u64_lane(sc1, seg) * xd0)
+                    + std.simd.i32x4.reduce_add(p2).to_f32() * (i8_from_u64_lane(sc1, seg + 2u64) * xd1)
+                    + std.simd.i32x4.reduce_add(p3).to_f32() * (i8_from_u64_lane(sc1, seg + 4u64) * xd2)
+                    + std.simd.i32x4.reduce_add(p4).to_f32() * (i8_from_u64_lane(sc1, seg + 6u64) * xd3)
+
+                a = std.bytes.load_u64_le(rw2, ql0); bb = std.bytes.load_u64_le(rw2, ql0 + 8u64)
+                c = std.bytes.load_u64_le(rw2, ql0 + 32u64); dd = std.bytes.load_u64_le(rw2, ql0 + 40u64)
+                e = std.bytes.load_u64_le(rw2, qh0); ff = std.bytes.load_u64_le(rw2, qh0 + 8u64)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(a, e)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(bb, ff))
+                p1 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx1)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(c, e >> 2)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(dd, ff >> 2))
+                p2 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx2)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(a >> 4, e >> 4)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(bb >> 4, ff >> 4))
+                p3 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx3)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(c >> 4, e >> 6)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(dd >> 4, ff >> 6))
+                p4 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx4)
+                hs2 += std.simd.i32x4.reduce_add(p1).to_f32() * (i8_from_u64_lane(sc2, seg) * xd0)
+                    + std.simd.i32x4.reduce_add(p2).to_f32() * (i8_from_u64_lane(sc2, seg + 2u64) * xd1)
+                    + std.simd.i32x4.reduce_add(p3).to_f32() * (i8_from_u64_lane(sc2, seg + 4u64) * xd2)
+                    + std.simd.i32x4.reduce_add(p4).to_f32() * (i8_from_u64_lane(sc2, seg + 6u64) * xd3)
+
+                a = std.bytes.load_u64_le(rw3, ql0); bb = std.bytes.load_u64_le(rw3, ql0 + 8u64)
+                c = std.bytes.load_u64_le(rw3, ql0 + 32u64); dd = std.bytes.load_u64_le(rw3, ql0 + 40u64)
+                e = std.bytes.load_u64_le(rw3, qh0); ff = std.bytes.load_u64_le(rw3, qh0 + 8u64)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(a, e)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(bb, ff))
+                p1 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx1)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(c, e >> 2)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(dd, ff >> 2))
+                p2 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx2)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(a >> 4, e >> 4)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(bb >> 4, ff >> 4))
+                p3 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx3)
+                std.bytes.store_u64_le_slice(mut tmp, 0u64, unpack_q6_i8_u64(c >> 4, e >> 6)); std.bytes.store_u64_le_slice(mut tmp, 8u64, unpack_q6_i8_u64(dd >> 4, ff >> 6))
+                p4 = std.simd.i8x16.sdot(zero4, std.simd.i8x16.load(tmp, 0u64), vx4)
+                hs3 += std.simd.i32x4.reduce_add(p1).to_f32() * (i8_from_u64_lane(sc3, seg) * xd0)
+                    + std.simd.i32x4.reduce_add(p2).to_f32() * (i8_from_u64_lane(sc3, seg + 2u64) * xd1)
+                    + std.simd.i32x4.reduce_add(p3).to_f32() * (i8_from_u64_lane(sc3, seg + 4u64) * xd2)
+                    + std.simd.i32x4.reduce_add(p4).to_f32() * (i8_from_u64_lane(sc3, seg + 6u64) * xd3)
+
+                seg += 1u64
+            }
+            t0 += std.f16.from_bits(std.bytes.load_u16_le(rw0, boff + 208u64)).to_f32() * hs0
+            t1 += std.f16.from_bits(std.bytes.load_u16_le(rw1, boff + 208u64)).to_f32() * hs1
+            t2 += std.f16.from_bits(std.bytes.load_u16_le(rw2, boff + 208u64)).to_f32() * hs2
+            t3 += std.f16.from_bits(std.bytes.load_u16_le(rw3, boff + 208u64)).to_f32() * hs3
+            half += 1u64
+        }
+        b += 1u64
+        boff += Q6_K_BLOCK_BYTES
+    }
+    (t0, t1, t2, t3)
 }

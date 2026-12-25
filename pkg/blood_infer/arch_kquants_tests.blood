@@ -565,3 +565,89 @@ test "GGUF arch auto-detection configures gemma3, mistral, mixtral, qwen3moe, an
         }
     }
 }
+
+test "Gemma4 GGUF (PLE + shared KV + double-wide MLP + V-norm + rope_freqs + out_scale) matches Python reference" {
+    let desc = std.bytes.Bytes.new()
+    let payload = std.bytes.Bytes.new()
+    push_gt(mut desc, mut payload, "token_embd.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 1.0).view_of())
+    push_gt(mut desc, mut payload, "per_layer_token_embd.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 2.0).view_of())
+    push_gt(mut desc, mut payload, "per_layer_model_proj.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 3.0).view_of())
+    push_gt(mut desc, mut payload, "per_layer_proj_norm.weight", [2u64], [1.0f32, 1.1f32])
+    push_gt(mut desc, mut payload, "rope_freqs.weight", [1u64], [2.0f32])
+
+    // Layer 0 (owns KV, SWA, inter=4)
+    push_gt(mut desc, mut payload, "blk.0.attn_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.0.attn_q_norm.weight", [2u64], [1.0f32, 1.2f32])
+    push_gt(mut desc, mut payload, "blk.0.attn_k_norm.weight", [2u64], [0.9f32, 1.1f32])
+    push_gt(mut desc, mut payload, "blk.0.attn_q.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 4.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_k.weight", [4u64, 2u64], det_mat_sin(2u64, 4u64, 5.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_v.weight", [4u64, 2u64], det_mat_sin(2u64, 4u64, 6.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.attn_output.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 7.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.post_attention_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.0.ffn_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.0.ffn_gate.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 8.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_up.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 9.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.ffn_down.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 10.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.post_ffw_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.0.inp_gate.weight", [4u64, 2u64], det_mat_sin(2u64, 4u64, 11.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.proj.weight", [2u64, 4u64], det_mat_sin(4u64, 2u64, 12.0).view_of())
+    push_gt(mut desc, mut payload, "blk.0.post_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.0.layer_output_scale.weight", [1u64], [0.9f32])
+
+    // Layer 1 (shares KV from layer 0, full attn + rope_freqs, double-wide inter=6)
+    push_gt(mut desc, mut payload, "blk.1.attn_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.1.attn_q_norm.weight", [2u64], [1.1f32, 0.9f32])
+    push_gt(mut desc, mut payload, "blk.1.attn_q.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 14.0).view_of())
+    push_gt(mut desc, mut payload, "blk.1.attn_output.weight", [4u64, 4u64], det_mat_sin(4u64, 4u64, 17.0).view_of())
+    push_gt(mut desc, mut payload, "blk.1.post_attention_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.1.ffn_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.1.ffn_gate.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 18.0).view_of())
+    push_gt(mut desc, mut payload, "blk.1.ffn_up.weight", [4u64, 6u64], det_mat_sin(6u64, 4u64, 19.0).view_of())
+    push_gt(mut desc, mut payload, "blk.1.ffn_down.weight", [6u64, 4u64], det_mat_sin(4u64, 6u64, 20.0).view_of())
+    push_gt(mut desc, mut payload, "blk.1.post_ffw_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.1.inp_gate.weight", [4u64, 2u64], det_mat_sin(2u64, 4u64, 21.0).view_of())
+    push_gt(mut desc, mut payload, "blk.1.proj.weight", [2u64, 4u64], det_mat_sin(4u64, 2u64, 22.0).view_of())
+    push_gt(mut desc, mut payload, "blk.1.post_norm.weight", [4u64], [1.0f32; 4])
+    push_gt(mut desc, mut payload, "blk.1.layer_output_scale.weight", [1u64], [0.8f32])
+    push_gt(mut desc, mut payload, "output_norm.weight", [4u64], [1.0f32; 4])
+
+    let out = std.bytes.Bytes.new()
+    push_u32_le(mut out, GGUF_MAGIC)
+    push_u32_le(mut out, 3u32)
+    push_u64_le(mut out, 37u64)
+    push_u64_le(mut out, 16u64)
+    push_gs(mut out, "general.architecture"); push_u32_le(mut out, 8u32); push_gs(mut out, "gemma4")
+    push_gu32(mut out, "gemma4.embedding_length", 4u32)
+    push_gu32(mut out, "gemma4.block_count", 2u32)
+    push_gu32(mut out, "gemma4.attention.head_count", 2u32)
+    push_gu32(mut out, "gemma4.attention.head_count_kv", 1u32)
+    push_gu32(mut out, "gemma4.attention.key_length", 2u32)
+    push_gu32(mut out, "gemma4.attention.key_length_swa", 2u32)
+    push_gu32(mut out, "gemma4.attention.sliding_window", 4u32)
+    push_gu32(mut out, "gemma4.attention.shared_kv_layers", 1u32)
+    push_gu32(mut out, "gemma4.embedding_length_per_layer_input", 2u32)
+    push_gu32(mut out, "gemma4.context_length", 8u32)
+    push_gf32(mut out, "gemma4.attention.layer_norm_rms_epsilon", 1.0e-6f32)
+    push_gf32(mut out, "gemma4.rope.freq_base", 1_000_000.0f32)
+    push_gf32(mut out, "gemma4.final_logit_softcapping", 30.0f32)
+    // gemma4.feed_forward_length = I32Array [4, 6]
+    push_gs(mut out, "gemma4.feed_forward_length"); push_u32_le(mut out, 9u32); push_u32_le(mut out, 5u32); push_u64_le(mut out, 2u64)
+    push_u32_le(mut out, 4u32); push_u32_le(mut out, 6u32)
+    // gemma4.attention.sliding_window_pattern = BoolArray [true, false]
+    push_gs(mut out, "gemma4.attention.sliding_window_pattern"); push_u32_le(mut out, 9u32); push_u32_le(mut out, 7u32); push_u64_le(mut out, 2u64)
+    out.push_byte(1u8); out.push_byte(0u8)
+
+    out.push_bytes(desc.view_of())
+    while (out.len() % 32u64) != 0u64 { out.push_byte(0u8) }
+    out.push_bytes(payload.view_of())
+
+    let g = GgufFile.parse(out.view_of())?
+    let model = Model.from_gguf(g, out.view_of())?
+    assert model.config.arch == "gemma4" && model.config.v_rms_norm
+    assert model.config.layer_inter_dim(0u64) == 4u64 && model.config.layer_inter_dim(1u64) == 6u64
+    assert model.config.layer_uses_swa(0u64) && !model.config.layer_uses_swa(1u64)
+    assert model.config.kv_source_for_layer(1u64) == 0u64
+
+    let expected: [f32; 6] = [-1.305158f32, -1.315072f32, -0.977625f32, -0.381468f32, 0.315833f32, 0.929383f32]
+    assert_logits_and_par(model, out.view_of(), [1u64, 3u64], expected, 1.0e-4f32)?
+}

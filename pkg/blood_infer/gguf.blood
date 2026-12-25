@@ -27,6 +27,7 @@ pub enum GgufValue {
     F32Array { items: Vec<f32> },
     I32Array { items: Vec<i32> },
     U32Array { items: Vec<u32> },
+    BoolArray { items: Vec<bool> },
     OtherArray { elem_type: u32, count: u64 },
 }
 
@@ -194,6 +195,15 @@ priv fn take_value(data: [u8], mut c: Cursor, ty: u32) -> GgufValue fails { Erro
                 i += 1u64
             }
             return .U32Array { items }
+        }
+        if elem_ty == 7u32 {
+            let items: Vec<bool> = Vec.with_capacity(count)
+            let i: u64 = 0u64
+            while i < count {
+                items.push(take_u8(data, mut c)? != 0u8)
+                i += 1u64
+            }
+            return .BoolArray { items }
         }
         if scalar_type_size(elem_ty) is .Some(sz) {
             let skip = std.u64.checked_mul(count, sz) catch {
@@ -376,6 +386,36 @@ pub fn GgufFile.get_f32_array(g: GgufFile, key: str) -> Option<Vec<f32>> {
 pub fn GgufFile.get_i32_array(g: GgufFile, key: str) -> Option<Vec<i32>> {
     match g.get_meta(key) {
         .Some(.I32Array { items }) => .Some(items),
+        _ => .None,
+    }
+}
+
+pub fn GgufFile.get_bool_array(g: GgufFile, key: str) -> Option<Vec<bool>> {
+    match g.get_meta(key) {
+        .Some(.BoolArray { items }) => .Some(items),
+        _ => .None,
+    }
+}
+
+pub fn GgufFile.get_u32_array(g: GgufFile, key: str) -> Option<Vec<u32>> {
+    match g.get_meta(key) {
+        .Some(.U32Array { items }) => .Some(items),
+        _ => .None,
+    }
+}
+
+pub fn GgufFile.get_u64_array(g: GgufFile, key: str) -> Option<Vec<u64>> {
+    match g.get_meta(key) {
+        .Some(.U32Array { items }) => {
+            let out: Vec<u64> = Vec.with_capacity(items.len())
+            for x in items { out.push(x.to_u64()) }
+            .Some(out)
+        }
+        .Some(.I32Array { items }) => {
+            let out: Vec<u64> = Vec.with_capacity(items.len())
+            for x in items { if x >= 0i32 { out.push(x.to_u64()) } else { out.push(0u64) } }
+            .Some(out)
+        }
         _ => .None,
     }
 }

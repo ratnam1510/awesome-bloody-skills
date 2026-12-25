@@ -191,7 +191,7 @@ pub fn Tokenizer.from_gguf(g: GgufFile) -> Tokenizer fails { Error } {
     let add_bos = g.get_bool("tokenizer.ggml.add_bos_token") ?? false
     let model_kind = g.get_str("tokenizer.ggml.model") ?? "llama"
     let gpt2_byte_level = model_kind == "gpt2"
-    let sp_space_prefix = model_kind == "llama"
+    let sp_space_prefix = model_kind == "llama" || model_kind == "gemma4"
     let tok = Tokenizer.new(
         move vocab,
         move scores,
