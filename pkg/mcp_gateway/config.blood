@@ -1,0 +1,250 @@
+/// Gateway configuration: the `mcpServers` JSON that MCP clients use, plus a policy per server.
+namespace mcp_gateway;
+
+/// Default time a tool call may take: 5 minutes.
+pub const DEFAULT_CALL_TIMEOUT_MS: u64 = 300_000u64
+
+/// Joins a server's name and its tool's name: `github` and `search` make `github__search`.
+pub const NAME_SEPARATOR: str = "__"
+
+/// One server behind the gateway.
+@derive(std.Eq, std.Show)
+pub struct ServerSpec {
+    pub name: str,
+    pub command: str,
+    pub args: Vec<str> = [],
+    pub cwd: str = "",
+    /// Added to the gateway's own environment.
+    pub env: Vec<(str, str)> = [],
+    /// Tools clients may see and call, or `.None` for all of them. `*` at the end matches any rest.
+    pub allow: Option<Vec<str>> = .None,
+    /// Tools clients may not see or call, even when `allow` names them.
+    pub deny: Vec<str> = [],
+    /// Most calls let through in any 60 seconds, or `.None` for no limit.
+    pub calls_per_minute: Option<u64> = .None,
+    pub timeout_ms: u64 = DEFAULT_CALL_TIMEOUT_MS,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Config {
+    pub servers: Vec<ServerSpec>,
+    /// File that gets one JSON line per call, or `.None` for no log.
+    pub log_file: Option<str> = .None,
+}
+
+/// Why a configuration was refused.
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub message: str,
+}
+
+/// Parses a configuration.
+///
+/// Unknown and repeated fields are refused rather than skipped: a misspelled `allow` would
+/// otherwise open up every tool.
+pub fn Config.parse(json: str) -> Config fails { ConfigError } {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => fail bad("not valid JSON") }
+    let root = doc.root()
+    let servers: Vec<ServerSpec> = []
+    let log_file: Option<str> = .None
+    let seen: Vec<str> = []
+    if !root.is_object() {
+        fail bad("expected a JSON object")
+    }
+    let it = root.fields()
+    loop {
+        let f = match it.next(root) { .Some(f) => f, .None => break }
+        let key = f.key_str()
+        note_key(mut seen, key, "the configuration")?
+        if key == "mcpServers" {
+            if !f.value.is_object() {
+                fail bad("'mcpServers' must be an object")
+            }
+            let names: Vec<str> = []
+            let each = f.value.fields()
+            loop {
+                let s = match each.next(f.value) { .Some(s) => s, .None => break }
+                let name = s.key_str()
+                note_key(mut names, name, "'mcpServers'")?
+                if parse_server(name, s.value)? is .Some(spec) {
+                    servers.push(spec)
+                }
+            }
+        } else if key == "logFile" {
+            log_file = .Some(text(f.value, "logFile")?)
+        } else {
+            fail bad("unknown field '$key'")
+        }
+    }
+    if servers.is_empty() {
+        fail bad("'mcpServers' names no enabled server")
+    }
+    Config { servers, log_file }
+}
+
+priv fn parse_server(name: str, node: std.json.DocNode) -> Option<ServerSpec> fails { ConfigError } {
+    let at = "server '$name'"
+    if !is_server_name(name) {
+        fail bad("$at: names may use letters, digits, '-' and '_', without '__' or a '_' at the end")
+    }
+    if !node.is_object() {
+        fail bad("$at: expected an object")
+    }
+    let spec = ServerSpec { name: name.clone(), command: "" }
+    let disabled = false
+    let seen: Vec<str> = []
+    let it = node.fields()
+    loop {
+        let f = match it.next(node) { .Some(f) => f, .None => break }
+        let key = f.key_str()
+        note_key(mut seen, key, at)?
+        let what = "$at: '$key'"
+        if key == "command" {
+            spec.command = text(f.value, what)?
+        } else if key == "args" {
+            spec.args = texts(f.value, what)?
+        } else if key == "cwd" {
+            spec.cwd = text(f.value, what)?
+        } else if key == "env" {
+            spec.env = pairs(f.value, what)?
+        } else if key == "allow" {
+            spec.allow = .Some(patterns(f.value, what)?)
+        } else if key == "deny" {
+            spec.deny = patterns(f.value, what)?
+        } else if key == "callsPerMinute" {
+            spec.calls_per_minute = .Some(positive(f.value, what)?)
+        } else if key == "timeoutMs" {
+            spec.timeout_ms = positive(f.value, what)?
+        } else if key == "disabled" {
+            disabled = f.value.as_bool() ?? fail bad("$what must be true or false")
+        } else if key == "type" {
+            let kind = text(f.value, what)?
+            if kind != "stdio" {
+                fail bad("$at: only stdio servers are supported, not '$kind'")
+            }
+        } else if key == "url" {
+            fail bad("$at: only stdio servers are supported, not a 'url'")
+        } else {
+            fail bad("$at: unknown field '$key'")
+        }
+    }
+    if spec.command.is_empty() {
+        fail bad("$at: 'command' is missing")
+    }
+    if disabled { .None } else { .Some(spec) }
+}
+
+/// Whether the policy lets clients see and call `tool`.
+pub fn ServerSpec.permits(s: ServerSpec, tool: str) -> bool {
+    if matches_any(s.deny, tool) {
+        return false
+    }
+    match s.allow {
+        .Some(allow) => matches_any(allow, tool),
+        .None => true,
+    }
+}
+
+priv fn matches_any(patterns: [str], tool: str) -> bool {
+    for p in patterns {
+        let hit = if p.ends_with("*") { tool.starts_with(p[0u64..p.len() - 1u64]) } else { p == tool }
+        if hit {
+            return true
+        }
+    }
+    false
+}
+
+/// Splits a name clients use into server and tool. Server names hold no separator, so the first
+/// one is always the right one.
+pub fn split_name(name: str) -> Option<(str, str)> {
+    let at = name.find(NAME_SEPARATOR) catch { NotFound => return .None }
+    let server: view str = name[0u64..at]
+    let tool: view str = name[at + NAME_SEPARATOR.len()..name.len()]
+    if server.is_empty() || tool.is_empty() {
+        return .None
+    }
+    .Some(("$server", "$tool"))
+}
+
+priv fn is_server_name(name: str) -> bool {
+    if name.is_empty() || name.contains(NAME_SEPARATOR) || name.ends_with("_") {
+        return false
+    }
+    for b in std.bytes.of_str(name) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bad(message: str) -> ConfigError { ConfigError { message: message.clone() } }
+
+priv fn note_key(mut seen: Vec<str>, key: str, at: str) fails { ConfigError } {
+    if seen.contains(key) {
+        fail bad("$at: '$key' appears twice")
+    }
+    seen.push(key.clone())
+}
+
+priv fn text(node: std.json.DocNode, what: str) -> str fails { ConfigError } {
+    let s = node.as_str() ?? fail bad("$what must be a string")
+    if s.contains("\0") {
+        fail bad("$what must not contain a NUL character")
+    }
+    s
+}
+
+priv fn positive(node: std.json.DocNode, what: str) -> u64 fails { ConfigError } {
+    let n = node.as_u64() ?? 0u64
+    if n == 0u64 {
+        fail bad("$what must be a whole number above 0")
+    }
+    n
+}
+
+priv fn texts(node: std.json.DocNode, what: str) -> Vec<str> fails { ConfigError } {
+    if !node.is_array() {
+        fail bad("$what must be a list of strings")
+    }
+    let out: Vec<str> = []
+    let it = node.elems()
+    loop {
+        match it.next(node) {
+            .Some(n) => out.push(text(n, what)?),
+            .None => break,
+        }
+    }
+    out
+}
+
+/// A `*` anywhere but at the end would look like a wildcard and match nothing.
+priv fn patterns(node: std.json.DocNode, what: str) -> Vec<str> fails { ConfigError } {
+    let out = texts(node, what)?
+    for p in out {
+        let star = p.find("*") catch { NotFound => continue }
+        if star + 1u64 != p.len() {
+            fail bad("$what: '*' only works at the end, not in '$p'")
+        }
+    }
+    out
+}
+
+priv fn pairs(node: std.json.DocNode, what: str) -> Vec<(str, str)> fails { ConfigError } {
+    if !node.is_object() {
+        fail bad("$what must be an object of strings")
+    }
+    let out: Vec<(str, str)> = []
+    let it = node.fields()
+    loop {
+        let f = match it.next(node) { .Some(f) => f, .None => break }
+        let key = f.key_str()
+        if key.is_empty() || key.contains("=") || key.contains("\0") {
+            fail bad("$what: '$key' is not a variable name")
+        }
+        out.push((key.clone(), text(f.value, "$what.$key")?))
+    }
+    out
+}

@@ -1,7 +1,8 @@
+/// Runs an `mcp` server over HTTP and SSE, with no access besides the network.
 Package {
     name: "mcp_http"
     version: "0.1.0"
     caps: [.Net]
     test_caps: [.Net]
-    deps: [Dep { name: "mcp", source: .Path { path: "../mcp" }, caps: [] }]
+    deps: [Dep { name: "mcp", caps: [] }]
 }

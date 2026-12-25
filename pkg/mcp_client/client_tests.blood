@@ -1,0 +1,65 @@
+namespace mcp_client;
+
+/// Runs a shell script as the server. Each `read` takes one message from the client.
+priv fn script(body: str) -> std.sys.Command needs { std.sys.Env } {
+    server_command("sh", ["-c", body.clone()], "", [])
+}
+
+priv fn info() -> mcp.Implementation { mcp.Implementation.new("test", "1") }
+
+priv const HELLO: str = "read a; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"fake\",\"version\":\"9\"}}}'; read b; "
+
+test "connects, follows pages, answers pings and calls a tool" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let c = Client.connect(script("$HELLO
+            read l1; echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"a\",\"inputSchema\":{}}],\"nextCursor\":\"p2\"}}'
+            read l2; echo '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"b\",\"inputSchema\":{}}]}}'
+            read call
+            echo '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}'
+            echo '{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\"}'
+            read pong
+            case \"$$pong\" in *result*) t=ponged;; *) t=wrong;; esac
+            echo '{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"'$$t'\"}]}}'
+            read end"), info())?
+        defer Client.close(move c)
+        assert c.server.server_info.name == "fake"
+        let tools = c.list_tools()?
+        assert tools.len() == 2
+        assert tools[1].name == "b"
+        assert c.call_tool("a", "{}")? == mcp.CallToolResult.text("ponged")
+    }
+}
+
+test "reports refusals, silence, a dead server and a missing program" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let c = Client.connect(script("$HELLO
+            read x; echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"no\"}}'
+            read y; read cancel; exit 0"), info())?
+        defer Client.close(move c)
+        let refused = try c.request("x/y", .None)
+        assert refused == .Err(ClientError.Refused { error: mcp.Error.new(-32601i32, "no") })
+        c.timeout_ms = 100u64
+        assert (try c.request("x/z", .None)) == .Err(ClientError.TimedOut)
+        c.timeout_ms = 5_000u64
+        assert (try c.request("x/w", .None)) == .Err(ClientError.Closed)
+
+        let failed = try {
+            Client.close(Client.connect(server_command("no-such-mcp-server", [], "", []), info())?)
+            false
+        } catch {
+            ClientError.Io { error } => error.kind is .NotFound,
+            ClientError.Refused { .. } | ClientError.Protocol { .. } | ClientError.Closed | ClientError.TimedOut => false,
+        }
+        assert failed
+    }
+}
+
+test "extra variables are added to the inherited environment" {
+    provide { std.sys.SystemEnv } {
+        let cmd = server_command("x", [], "", [("MCP_EXTRA", "1"), ("PATH", "/only")])
+        let env = cmd.env ?? []
+        assert env.contains("MCP_EXTRA=1")
+        assert env.contains("PATH=/only")
+        assert env.len() == std.sys.Env.vars().len() + 1u64
+    }
+}

@@ -1,0 +1,550 @@
+/// The gateway itself, without I/O: messages and the time go in, [[Action]]s come out.
+///
+/// Requests to servers get IDs of the gateway's own, so calls to several servers, or several to
+/// one, can run at the same time and finish in any order. Tool definitions, arguments, results
+/// and errors pass through as they are, apart from the tool's name.
+namespace mcp_gateway;
+
+/// How long a server may take to start and list its tools. `npx` may have to download it first.
+pub const START_TIMEOUT_MS: u64 = 60_000u64
+
+priv const WINDOW_MS: u64 = 60_000u64
+priv const MAX_LIST_PAGES: u64 = 100u64
+
+/// What the caller has to do next. `server` is an index into [[Config.servers]].
+@derive(std.Eq, std.Show)
+pub enum Action {
+    /// Send this message to the client.
+    ToClient { message: str },
+    /// Send this message to a server.
+    ToServer { server: u64, message: str },
+    /// Shut a server down. Nothing more will be sent to it.
+    Stop { server: u64, reason: str },
+    /// Write down how a call ended.
+    Log { record: CallRecord },
+}
+
+/// How one call ended. It never holds arguments or results, which may be secret.
+@derive(std.Eq, std.Show)
+pub struct CallRecord {
+    pub server: str,
+    pub tool: str,
+    pub outcome: Outcome,
+    pub duration_ms: u64,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Outcome {
+    Ok,
+    /// The tool ran and reported a failure.
+    ToolError,
+    /// The server refused the request.
+    ProtocolError,
+    /// The policy does not permit this tool.
+    Denied,
+    RateLimited,
+    TimedOut,
+    Cancelled,
+    /// The server is not running, or stopped during the call.
+    Unavailable,
+}
+
+pub fn Outcome.as_str(o: Outcome) -> str {
+    match o {
+        .Ok => "ok",
+        .ToolError => "tool_error",
+        .ProtocolError => "protocol_error",
+        .Denied => "denied",
+        .RateLimited => "rate_limited",
+        .TimedOut => "timed_out",
+        .Cancelled => "cancelled",
+        .Unavailable => "unavailable",
+    }
+}
+
+@derive(Copy, std.Eq)
+priv enum Phase {
+    /// Until it has listed its tools for the first time.
+    Starting,
+    Ready,
+    Down,
+}
+
+priv struct Upstream {
+    spec: ServerSpec,
+    phase: Phase = .Starting,
+    /// The tools clients may see, as JSON under the names they use.
+    tools: Vec<str> = [],
+    /// Tools of a listing that is still going on.
+    listing: Vec<str> = [],
+    pages: u64 = 0u64,
+    /// The tools changed during a listing, so another has to follow.
+    stale: bool = false,
+    /// When it let calls through, in the last minute.
+    recent: Vec<u64> = [],
+}
+
+@derive(std.Eq)
+priv enum Purpose {
+    Initialize,
+    ListTools,
+    Call { client_id: jsonrpc.Id, tool: str },
+}
+
+priv struct Pending {
+    id: i64,
+    server: u64,
+    purpose: Purpose,
+    started_ms: u64,
+    deadline_ms: u64,
+}
+
+pub struct Gateway {
+    priv info: mcp.Implementation,
+    priv upstreams: Vec<Upstream>,
+    priv pending: Vec<Pending> = [],
+    priv next_id: i64 = 1i64,
+    /// `tools/list` requests that wait for servers to start.
+    priv waiting: Vec<jsonrpc.Id> = [],
+    priv client_ready: bool = false,
+}
+
+pub fn Gateway.new(servers: [ServerSpec], info: mcp.Implementation) -> Gateway {
+    let upstreams: Vec<Upstream> = []
+    for spec in servers {
+        upstreams.push(Upstream { spec: spec.clone() })
+    }
+    Gateway { info: info.clone(), upstreams }
+}
+
+/// Greets every server. Call this once, first.
+pub fn Gateway.start(mut g: Gateway, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    for i in 0u64..g.upstreams.len() {
+        let params = mcp.encode_initialize_params(mcp.InitializeParams {
+            protocol_version: mcp.PROTOCOL_VERSION_2025_11_25,
+            capabilities: mcp.ClientCapabilities.default(),
+            client_info: g.info.clone(),
+        })
+        ask(mut g, i, .Initialize, mcp.METHOD_INITIALIZE, .Some(params), now_ms, START_TIMEOUT_MS, mut out)
+    }
+    out
+}
+
+/// Whether an answer from a server is due.
+pub fn Gateway.is_busy(g: Gateway) -> bool { !g.pending.is_empty() }
+
+/// Handles a message from the client.
+pub fn Gateway.on_client(mut g: Gateway, text: str, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    let message = jsonrpc.parse_message(text) catch {
+        jsonrpc.Error { code, message, .. } => {
+            reply_error(jsonrpc.Id.null(), mcp.Error.new(code, message), mut out)
+            return out
+        }
+    }
+    match message {
+        .Request { request } => {
+            let id = request.id.clone()
+            on_request(mut g, request, now_ms, mut out) catch { e => reply_error(id, e, mut out) }
+        }
+        .Notification { notification } => {
+            if notification.method == mcp.METHOD_NOTIFICATIONS_INITIALIZED {
+                g.client_ready = true
+            } else if notification.method == mcp.METHOD_NOTIFICATIONS_CANCELLED {
+                on_cancelled(mut g, notification, now_ms, mut out)
+            }
+        }
+        // The gateway asks the client nothing.
+        .Response { .. } => (),
+    }
+    out
+}
+
+priv fn on_request(mut g: Gateway, req: jsonrpc.Request, now_ms: u64, mut out: Vec<Action>) fails { mcp.Error } {
+    if req.method == mcp.METHOD_INITIALIZE {
+        let p = mcp.decode_initialize_params(req.params ?? fail mcp.Error.invalid_params("initialize requires params"))?
+        // Without 2025-03-26, the one revision whose clients may send batches.
+        let version = mcp.negotiate_initialize_version_from(
+            p.protocol_version,
+            [mcp.PROTOCOL_VERSION_2025_11_25, mcp.PROTOCOL_VERSION_2025_06_18, mcp.PROTOCOL_VERSION_2024_11_05],
+        )
+        let result = mcp.encode_initialize_result(mcp.InitializeResult {
+            protocol_version: version,
+            capabilities: mcp.ServerCapabilities { tools: .Some(mcp.ListChangedCap { list_changed: true }) },
+            server_info: g.info.clone(),
+        })
+        reply(req.id, result, mut out)
+    } else if req.method == mcp.METHOD_PING {
+        reply(req.id, mcp.encode_empty_object(), mut out)
+    } else if req.method == mcp.METHOD_TOOLS_LIST {
+        g.waiting.push(req.id.clone())
+        answer_waiting(mut g, mut out)
+    } else if req.method == mcp.METHOD_TOOLS_CALL {
+        call_tool(mut g, req, now_ms, mut out)?
+    } else {
+        fail mcp.Error.method_not_found(req.method)
+    }
+}
+
+priv fn call_tool(mut g: Gateway, req: jsonrpc.Request, now_ms: u64, mut out: Vec<Action>) fails { mcp.Error } {
+    let params = req.params ?? fail mcp.Error.invalid_params("tools/call requires params")
+    let name = field_text(params, "name") ?? fail mcp.Error.invalid_params("tools/call requires a tool name")
+    let (server, tool) = split_name(name) ?? fail mcp.Error.invalid_params("unknown tool: $name")
+    let i = for k in 0u64..g.upstreams.len() {
+        if g.upstreams[k].spec.name == server { break k }
+    } else { fail mcp.Error.invalid_params("unknown tool: $name") }
+
+    if !g.upstreams[i].spec.permits(tool) {
+        log(server, tool, .Denied, 0u64, mut out)
+        fail mcp.Error.invalid_params("tool '$name' is not permitted by the gateway's policy")
+    }
+    let forwarded = with_name(params, tool) ?? fail mcp.Error.invalid_params("malformed tools/call params")
+    if !(g.upstreams[i].phase is .Ready) {
+        let why = if g.upstreams[i].phase is .Starting { "is still starting; try again shortly" } else { "is not running" }
+        log(server, tool, .Unavailable, 0u64, mut out)
+        reply_tool_error(req.id, "MCP server '$server' $why", mut out)
+        return ()
+    }
+    if !take_slot(mut g.upstreams[i], now_ms) {
+        log(server, tool, .RateLimited, 0u64, mut out)
+        let limit = g.upstreams[i].spec.calls_per_minute ?? 0u64
+        reply_tool_error(req.id, "Rate limit: MCP server '$server' takes at most $limit calls a minute; try again later", mut out)
+        return ()
+    }
+    let timeout = g.upstreams[i].spec.timeout_ms
+    ask(mut g, i, .Call { client_id: req.id.clone(), tool }, mcp.METHOD_TOOLS_CALL, .Some(forwarded), now_ms, timeout, mut out)
+}
+
+/// Counts a call against the limit. `false` when the last minute is full.
+priv fn take_slot(mut u: Upstream, now_ms: u64) -> bool {
+    let limit = u.spec.calls_per_minute ?? return true
+    u.recent.retain(|at| now_ms - at < WINDOW_MS)
+    if u.recent.len() >= limit {
+        return false
+    }
+    u.recent.push(now_ms)
+    true
+}
+
+priv fn on_cancelled(mut g: Gateway, note: jsonrpc.Notification, now_ms: u64, mut out: Vec<Action>) {
+    let params = note.params ?? return ()
+    let c = mcp.decode_cancelled_params(params) catch { mcp.Error { .. } => return () }
+    g.waiting.retain(|id| id != c.request_id)
+    for k in 0u64..g.pending.len() {
+        let p = g.pending[k]
+        if p.purpose is .Call { client_id, tool } {
+            if client_id == c.request_id {
+                log(g.upstreams[p.server].spec.name, tool, .Cancelled, now_ms - p.started_ms, mut out)
+                cancel(p, c.reason ?? "cancelled by the client", mut out)
+                let _ = g.pending.remove(k) catch { NotFound => return () }
+                return ()
+            }
+        }
+    }
+}
+
+/// Handles a message from a server.
+pub fn Gateway.on_server(mut g: Gateway, server: u64, text: str, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if g.upstreams[server].phase is .Down {
+        return out
+    }
+    let message = jsonrpc.parse_message(text) catch {
+        // Some servers print to stdout by mistake. If that was an answer, its deadline still holds.
+        jsonrpc.Error { .. } => return out,
+    }
+    match message {
+        .Response { response } => on_response(mut g, server, response, now_ms, mut out),
+        .Request { request } => out.push(.ToServer { server, message: mcp.answer_server_request(request) }),
+        .Notification { notification } => {
+            if notification.method == mcp.METHOD_NOTIFICATIONS_PROGRESS {
+                out.push(.ToClient { message: mcp.encode_client_notification(notification.method, notification.params) })
+            } else if notification.method == mcp.METHOD_NOTIFICATIONS_TOOLS_LIST_CHANGED {
+                refresh(mut g, server, now_ms, mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn on_response(mut g: Gateway, server: u64, res: jsonrpc.Response, now_ms: u64, mut out: Vec<Action>) {
+    let k = for k in 0u64..g.pending.len() {
+        if g.pending[k].server == server && res.id == (jsonrpc.Id.Int { value: g.pending[k].id }) { break k }
+    } else { return () }
+    let p = g.pending.remove(k) catch { NotFound => return () }
+    match p.purpose {
+        .Initialize => {
+            let raw = match res.outcome {
+                .Result { raw } => raw,
+                .Error { error } => return take_down(mut g, server, "refused initialize: ${error.message}", now_ms, mut out),
+            }
+            let hello = mcp.decode_initialize_result(raw) catch {
+                e => return take_down(mut g, server, "bad initialize result: ${e.message}", now_ms, mut out),
+            }
+            if !(mcp.protocol_era(hello.protocol_version) is .Some(.Stateful)) {
+                return take_down(mut g, server, "unsupported protocol version '${hello.protocol_version}'", now_ms, mut out)
+            }
+            out.push(.ToServer { server, message: mcp.encode_client_notification(mcp.METHOD_NOTIFICATIONS_INITIALIZED, .None) })
+            if hello.capabilities.tools.is_some() {
+                list_page(mut g, server, .None, now_ms, mut out)
+            } else {
+                g.upstreams[server].phase = .Ready
+                answer_waiting(mut g, mut out)
+            }
+        }
+        .ListTools => {
+            let raw = match res.outcome {
+                .Result { raw } => raw,
+                .Error { error } => return listing_failed(mut g, server, "refused tools/list: ${error.message}", now_ms, mut out),
+            }
+            on_tools(mut g, server, raw, now_ms, mut out)
+        }
+        .Call { client_id, tool } => {
+            let outcome: Outcome = match res.outcome {
+                .Result { raw } => {
+                    reply(client_id, raw, mut out)
+                    if field_true(raw, "isError") { .ToolError } else { .Ok }
+                }
+                .Error { error } => {
+                    reply_error(client_id, mcp.Error.from_rpc_error(error), mut out)
+                    .ProtocolError
+                }
+            }
+            log(g.upstreams[server].spec.name, tool, outcome, now_ms - p.started_ms, mut out)
+        }
+    }
+}
+
+priv fn on_tools(mut g: Gateway, server: u64, raw: str, now_ms: u64, mut out: Vec<Action>) {
+    let doc = std.json.Doc.parse(raw) catch {
+        std.json.Bad { .. } => return listing_failed(mut g, server, "bad tools/list result", now_ms, mut out),
+    }
+    let list = doc.root().get("tools") ?? return listing_failed(mut g, server, "tools/list result without tools", now_ms, mut out)
+    let prefix = "${g.upstreams[server].spec.name}$NAME_SEPARATOR"
+    let it = list.elems()
+    loop {
+        let node = match it.next(list) { .Some(n) => n, .None => break }
+        let name = match node.get("name") { .Some(n) => n.as_str() ?? continue, .None => continue }
+        if g.upstreams[server].spec.permits(name) {
+            let original = std.text.from_utf8_slice(node.raw_bytes()) catch { std.Malformed { .. } => continue }
+            if with_name(original, "$prefix$name") is .Some(tool) {
+                g.upstreams[server].listing.push(tool)
+            }
+        }
+    }
+    g.upstreams[server].pages += 1u64
+    let cursor: Option<str> = match doc.root().get("nextCursor") { .Some(c) => c.as_str(), .None => .None }
+    if cursor.is_some() {
+        if g.upstreams[server].pages >= MAX_LIST_PAGES {
+            return listing_failed(mut g, server, "tools/list did not end after $MAX_LIST_PAGES pages", now_ms, mut out)
+        }
+        return list_page(mut g, server, cursor, now_ms, mut out)
+    }
+    let was_ready = g.upstreams[server].phase is .Ready
+    g.upstreams[server].tools = std.mem.take(mut g.upstreams[server].listing)
+    g.upstreams[server].pages = 0u64
+    g.upstreams[server].phase = .Ready
+    if was_ready {
+        tools_changed(g, mut out)
+    }
+    answer_waiting(mut g, mut out)
+    if g.upstreams[server].stale {
+        g.upstreams[server].stale = false
+        list_page(mut g, server, .None, now_ms, mut out)
+    }
+}
+
+/// A server that cannot list its tools at the start is of no use. Later, the old list stays.
+priv fn listing_failed(mut g: Gateway, server: u64, reason: str, now_ms: u64, mut out: Vec<Action>) {
+    g.upstreams[server].listing.clear()
+    g.upstreams[server].pages = 0u64
+    g.upstreams[server].stale = false
+    if g.upstreams[server].phase is .Starting {
+        take_down(mut g, server, reason, now_ms, mut out)
+    }
+}
+
+priv fn refresh(mut g: Gateway, server: u64, now_ms: u64, mut out: Vec<Action>) {
+    for p in g.pending {
+        if p.server == server && !(p.purpose is .Call { .. }) {
+            g.upstreams[server].stale = true
+            return ()
+        }
+    }
+    list_page(mut g, server, .None, now_ms, mut out)
+}
+
+priv fn list_page(mut g: Gateway, server: u64, cursor: Option<str>, now_ms: u64, mut out: Vec<Action>) {
+    ask(mut g, server, .ListTools, mcp.METHOD_TOOLS_LIST, mcp.encode_cursor_params(cursor), now_ms, START_TIMEOUT_MS, mut out)
+}
+
+/// Call this when a server exits, or can't be started, read or written to.
+pub fn Gateway.on_server_gone(mut g: Gateway, server: u64, reason: str, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    take_down(mut g, server, reason, now_ms, mut out)
+    out
+}
+
+priv fn take_down(mut g: Gateway, server: u64, reason: str, now_ms: u64, mut out: Vec<Action>) {
+    if g.upstreams[server].phase is .Down {
+        return ()
+    }
+    g.upstreams[server].phase = .Down
+    let had_tools = !g.upstreams[server].tools.is_empty()
+    g.upstreams[server].tools.clear()
+    g.upstreams[server].listing.clear()
+    let name = g.upstreams[server].spec.name.clone()
+    for p in g.pending {
+        if p.server == server {
+            if p.purpose is .Call { client_id, tool } {
+                log(name, tool, .Unavailable, now_ms - p.started_ms, mut out)
+                reply_tool_error(client_id, "MCP server '$name' stopped during the call: $reason", mut out)
+            }
+        }
+    }
+    g.pending.retain(|p| p.server != server)
+    out.push(.Stop { server, reason: reason.clone() })
+    if had_tools {
+        tools_changed(g, mut out)
+    }
+    answer_waiting(mut g, mut out)
+}
+
+/// Ends what has taken too long. Call this regularly.
+pub fn Gateway.tick(mut g: Gateway, now_ms: u64) -> Vec<Action> {
+    let out: Vec<Action> = []
+    loop {
+        let k = for k in 0u64..g.pending.len() {
+            if g.pending[k].deadline_ms <= now_ms { break k }
+        } else { return out }
+        let p = g.pending.remove(k) catch { NotFound => return out }
+        match p.purpose {
+            .Initialize => take_down(mut g, p.server, "did not start in time", now_ms, mut out),
+            .ListTools => listing_failed(mut g, p.server, "did not list its tools in time", now_ms, mut out),
+            .Call { client_id, tool } => {
+                let name = g.upstreams[p.server].spec.name.clone()
+                log(name, tool, .TimedOut, now_ms - p.started_ms, mut out)
+                cancel(p, "timed out", mut out)
+                reply_tool_error(client_id, "MCP server '$name' did not answer within ${g.upstreams[p.server].spec.timeout_ms} ms", mut out)
+            }
+        }
+    }
+}
+
+priv fn answer_waiting(mut g: Gateway, mut out: Vec<Action>) {
+    if g.waiting.is_empty() {
+        return ()
+    }
+    for u in g.upstreams {
+        if u.phase is .Starting {
+            return ()
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    for u in g.upstreams {
+        for t in u.tools {
+            w.raw(t) catch { std.json.Bad { .. } => continue }
+        }
+    }
+    w.end_array()
+    w.end_object()
+    let result = w.finish()
+    for id in g.waiting {
+        reply(id, result, mut out)
+    }
+    g.waiting.clear()
+}
+
+priv fn tools_changed(g: Gateway, mut out: Vec<Action>) {
+    if g.client_ready {
+        out.push(.ToClient { message: mcp.encode_client_notification(mcp.METHOD_NOTIFICATIONS_TOOLS_LIST_CHANGED, .None) })
+    }
+}
+
+priv fn ask(
+    mut g: Gateway,
+    server: u64,
+    move purpose: Purpose,
+    method: str,
+    params_json: Option<str>,
+    now_ms: u64,
+    timeout_ms: u64,
+    mut out: Vec<Action>,
+) {
+    let id = g.next_id
+    g.next_id += 1i64
+    let message = mcp.encode_client_request(jsonrpc.Id.Int { value: id }, method, params_json) catch {
+        e => {
+            if purpose is .Call { client_id, .. } {
+                reply_error(client_id, e, mut out)
+            }
+            return ()
+        }
+    }
+    g.pending.push(Pending { id, server, purpose, started_ms: now_ms, deadline_ms: std.u64.saturating_add(now_ms, timeout_ms) })
+    out.push(.ToServer { server, message })
+}
+
+priv fn cancel(p: Pending, reason: str, mut out: Vec<Action>) {
+    let params = mcp.encode_cancelled_params(jsonrpc.Id.Int { value: p.id }, reason)
+    out.push(.ToServer { server: p.server, message: mcp.encode_client_notification(mcp.METHOD_NOTIFICATIONS_CANCELLED, .Some(params)) })
+}
+
+priv fn reply(id: jsonrpc.Id, result_json: str, mut out: Vec<Action>) {
+    out.push(.ToClient { message: mcp.encode_response(id, result_json) })
+}
+
+priv fn reply_error(id: jsonrpc.Id, error: mcp.Error, mut out: Vec<Action>) {
+    out.push(.ToClient { message: mcp.encode_error_response(id, error) })
+}
+
+/// A failure the model should see and can react to, unlike a JSON-RPC error.
+priv fn reply_tool_error(id: jsonrpc.Id, text: str, mut out: Vec<Action>) {
+    reply(id, mcp.encode_call_tool_result(mcp.CallToolResult.error_text(text.clone())), mut out)
+}
+
+priv fn log(server: str, tool: str, outcome: Outcome, duration_ms: u64, mut out: Vec<Action>) {
+    out.push(.Log { record: CallRecord { server: server.clone(), tool: tool.clone(), outcome, duration_ms } })
+}
+
+priv fn field_text(json: str, key: str) -> Option<str> {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return .None }
+    match doc.root().get(key) { .Some(n) => n.as_str(), .None => .None }
+}
+
+priv fn field_true(json: str, key: str) -> bool {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return false }
+    match doc.root().get(key) { .Some(n) => n.as_bool() ?? false, .None => false }
+}
+
+/// The JSON object with its `name` replaced and everything else untouched. `.None` when it has
+/// no name or more than one: a server might read a different one than the policy did.
+priv fn with_name(json: str, name: str) -> Option<str> {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if !root.is_object() {
+        return .None
+    }
+    let w = std.json.Writer.new()
+    let names = 0u64
+    w.begin_object()
+    let it = root.fields()
+    loop {
+        let f = match it.next(root) { .Some(f) => f, .None => break }
+        let key = f.key_str()
+        if key == "name" {
+            names += 1u64
+            w.field_str("name", name)
+        } else {
+            // Not `encode()`, which rewrites numbers and could change large ones.
+            let raw = std.text.from_utf8_slice(f.value.raw_bytes()) catch { std.Malformed { .. } => return .None }
+            w.field_raw(key, raw) catch { std.json.Bad { .. } => return .None }
+        }
+    }
+    w.end_object()
+    if names == 1u64 { .Some(w.finish()) } else { .None }
+}

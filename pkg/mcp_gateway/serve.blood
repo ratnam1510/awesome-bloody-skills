@@ -1,0 +1,214 @@
+/// Runs a [[Gateway]] for real: child processes on one side, stdin and stdout on the other.
+namespace mcp_gateway;
+
+/// How often to look for answers while one is due. The pipes of several children can't be waited
+/// for together.
+priv const BUSY_WAIT_NS: u64 = 2_000_000u64
+/// How often to look for news from servers, such as an exit, while nothing is due.
+priv const IDLE_WAIT_NS: u64 = 250_000_000u64
+/// How long calls may still take once the client has closed stdin.
+priv const DRAIN_MS: u64 = 5_000u64
+/// Most messages taken from one server before the others get a turn.
+priv const TURN: u64 = 64u64
+
+/// A server that has started and not been stopped. `server` is its index in the configuration.
+priv struct Running {
+    server: u64,
+    process: mcp_client.ServerProcess,
+}
+
+/// Serves `config` on stdin and stdout until the client closes stdin, then stops every server.
+///
+/// Fails when the log file can't be written, before any server is started.
+pub fn serve(config: Config, info: mcp.Implementation)
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    if config.log_file is .Some(path) {
+        append(path, "")?
+    }
+    let poller = std.sys.Poll.open()?
+    // A file can't be waited for, but reading one doesn't block either.
+    let waits = try {
+        std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let servers: Vec<Running> = []
+    let result = try run(config, Gateway.new(config.servers, info), mut poller, waits, mut servers)
+    for r in move servers {
+        let Running { process, .. } = move r
+        mcp_client.ServerProcess.close(move process, mcp_client.CLOSE_GRACE_NS)
+    }
+    let closed = try std.sys.Poll.close(mut poller)
+    result?
+    closed?
+}
+
+priv fn run(
+    config: Config,
+    move g: Gateway,
+    mut poller: std.sys.Poller,
+    waits: bool,
+    mut servers: Vec<Running>,
+) needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let actions = g.start(now_ms())
+    for i in 0u64..config.servers.len() {
+        let s = config.servers[i]
+        let cmd = mcp_client.server_command(s.command, s.args, s.cwd, s.env)
+        try {
+            servers.push(Running { server: i, process: mcp_client.ServerProcess.spawn(cmd)? })
+        } catch {
+            std.sys.IoError { .. } => actions.append_move(g.on_server_gone(i, "could not start '${s.command}'", now_ms())),
+        }
+    }
+    if !perform(config, mut g, mut servers, move actions)? {
+        return ()
+    }
+
+    let framer = mcp.StdioFramer.new()
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    let events: Vec<std.sys.PollEvent> = []
+    let drain_until: Option<u64> = .None
+    loop {
+        let moved = false
+        for i in 0u64..config.servers.len() {
+            for _ in 0u64..TURN {
+                let next = hear(mut g, mut servers, i) ?? break
+                moved = true
+                if !perform(config, mut g, mut servers, move next)? {
+                    return ()
+                }
+            }
+        }
+        let overdue = g.tick(now_ms())
+        if !perform(config, mut g, mut servers, move overdue)? {
+            return ()
+        }
+
+        let wait = if moved { 0u64 } else if g.is_busy() { BUSY_WAIT_NS } else { IDLE_WAIT_NS }
+        if drain_until is .Some(end) {
+            if !g.is_busy() || now_ms() >= end {
+                return ()
+            }
+            std.sys.Clock.sleep(std.time.nanos(wait))
+            continue
+        }
+        if waits {
+            events.clear()
+            if std.sys.Poll.wait(mut poller, mut events, .Some(wait))? == 0u64 {
+                continue
+            }
+        }
+        chunk.clear()
+        let ended = std.sys.Stdio.read_in(mut chunk)? == 0u64
+        if !ended {
+            framer.push(chunk.view_of()) catch { mcp.Error { message, .. } => fail std.sys.io(.Invalid, "stdin: $message") }
+        }
+        loop {
+            let frame = try {
+                if ended { framer.finish()? } else { framer.next_frame()? }
+            } catch {
+                e => {
+                    let refusal = mcp.encode_error_response(jsonrpc.Id.null(), e)
+                    if !perform(config, mut g, mut servers, [.ToClient { message: refusal }])? {
+                        return ()
+                    }
+                    continue
+                }
+            }
+            let line = frame ?? break
+            let next = g.on_client(line, now_ms())
+            if !perform(config, mut g, mut servers, move next)? {
+                return ()
+            }
+        }
+        if ended {
+            drain_until = .Some(now_ms() + DRAIN_MS)
+        }
+    }
+}
+
+priv fn find(servers: Vec<Running>, server: u64) -> Option<u64> {
+    for k in 0u64..servers.len() {
+        if servers[k].server == server {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// What follows from the next message of server `i`, or `.None` when it has said nothing new.
+priv fn hear(mut g: Gateway, mut servers: Vec<Running>, i: u64) -> Option<Vec<Action>> needs { std.sys.Clock } {
+    let k = find(servers, i) ?? return .None
+    let got: mcp_client.Received = servers[k].process.receive(0u64) catch {
+        std.sys.IoError { .. } => .Closed,
+        mcp.Error { message, .. } => return .Some(g.on_server_gone(i, message, now_ms())),
+    }
+    match got {
+        .Line { text } => .Some(g.on_server(i, text, now_ms())),
+        .Idle => .None,
+        .Closed => .Some(g.on_server_gone(i, "it exited", now_ms())),
+    }
+}
+
+/// Carries out `actions` and whatever follows from them. `false` when the client is gone.
+priv fn perform(
+    config: Config,
+    mut g: Gateway,
+    mut servers: Vec<Running>,
+    move actions: Vec<Action>,
+) -> bool needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let todo = actions
+    while !todo.is_empty() {
+        let more: Vec<Action> = []
+        for a in todo {
+            match a {
+                .ToClient { message } => {
+                    if !std.sys.Stdio.write_out_or_broken_pipe(mcp.encode_stdio_line(message).view_of())? {
+                        return false
+                    }
+                }
+                .ToServer { server, message } => {
+                    let k = find(servers, server) ?? continue
+                    servers[k].process.send(message) catch {
+                        std.sys.IoError { .. } => more.append_move(g.on_server_gone(server, "it stopped reading", now_ms())),
+                    }
+                }
+                .Stop { server, reason } => {
+                    std.sys.Stdio.eprintln("mcp-gateway: server '${config.servers[server].name}' stopped: $reason")
+                    let k = find(servers, server) ?? continue
+                    let Running { process, .. } = servers.remove(k) catch { NotFound => continue }
+                    mcp_client.ServerProcess.close(move process, 0u64)
+                }
+                .Log { record } => {
+                    if config.log_file is .Some(path) {
+                        append(path, log_line(record, std.sys.Clock.wall().ns / 1_000_000i64)) catch {
+                            std.sys.IoError { .. } => std.sys.Stdio.eprintln("mcp-gateway: can't write to $path"),
+                        }
+                    }
+                }
+            }
+        }
+        todo = more
+    }
+    true
+}
+
+/// One line of the call log. `time_ms` counts from 1970.
+pub fn log_line(r: CallRecord, time_ms: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("timeMs", time_ms)
+    w.field_str("server", r.server)
+    w.field_str("tool", r.tool)
+    w.field_str("outcome", r.outcome.as_str())
+    w.field_u64("durationMs", r.duration_ms)
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+priv fn append(path: str, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000u64 }

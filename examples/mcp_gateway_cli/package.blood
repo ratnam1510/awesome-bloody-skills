@@ -1,0 +1,10 @@
+Package {
+    name: "mcp_gateway_cli"
+    version: "0.1.0"
+    entry: "mcp_gateway_cli.main"
+    caps: [.Stdio, .Process, .Env, .Clock, .Fs]
+    deps: [
+        Dep { name: "mcp", caps: [] }
+        Dep { name: "mcp_gateway", caps: [.Stdio, .Process, .Env, .Clock, .Fs] }
+    ]
+}
